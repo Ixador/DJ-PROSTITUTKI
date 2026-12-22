@@ -145,7 +145,7 @@ class DeckView(QFrame):
         self.mode_buttons[0].setChecked(True)
         padbox.addLayout(modes)
         self.extra = QComboBox()
-        self.extra.addItems(["Доп. режимы…", "Метки", "Петли", "Эффекты эквалайзера"])
+        self.extra.addItems(["Доп. режимы…", "Метки", "Петли", "Эффекты эквалайзера", "Ролл", "Слайсер"])
         self.extra.currentIndexChanged.connect(self.extra_mode)
         padbox.addWidget(self.extra)
         grid = QGridLayout()
@@ -210,7 +210,9 @@ class DeckView(QFrame):
                   ("Сэмпл 1","Сэмпл 2","Сэмпл 3","Сэмпл 4"),
                   ("Метка 1","Метка 2","Метка 3","Метка 4"),
                   ("1 доля","2 доли","4 доли","8 долей"),
-                  ("Срез низ.","Срез верх.","Бас +","Сброс"))
+                  ("Срез низ.","Срез верх.","Бас +","Сброс"),
+                  ("¼ доли","½ доли","1 доля","2 доли"),
+                  ("Срез −1","Срез 0","Срез +1","Срез +2"))
         for b, label in zip(self.pads, labels[mode]):
             b.setText(label)
             b.setToolTip("ПКМ — выбрать звуковой файл" if mode == 3 else "")

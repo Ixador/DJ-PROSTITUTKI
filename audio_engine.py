@@ -12,6 +12,7 @@ from pathlib import Path
 import numpy as np
 import sounddevice as sd
 from scipy import signal
+from audio_fx import DeckFX, MixRecorder
 
 
 RATE = 44100
@@ -94,6 +95,23 @@ class Deck:
         self.effect = None
         self.samples = [None] * 4
         self.sample_pos = [None] * 4
+        self.fx = DeckFX()
+        self.stems = None
+        self.stem_gains = [1.0, 1.0, 1.0]
+        self.roll = None
+        self.slice_state = None
+
+    def read(self, indices, frac):
+        if self.stems is None or self.stem_gains == [1.0, 1.0, 1.0]:
+            sources = [(self.data, 1.0)]
+        else:
+            sources = zip(self.stems, self.stem_gains)
+        out = np.zeros((len(indices), 2), dtype=np.float32)
+        nxt = np.minimum(indices+1, len(self.data)-1)
+        for data, gain in sources:
+            if gain:
+                out += (data[indices]*(1-frac) + data[nxt]*frac)*gain
+        return out
 
     def reset_filter(self):
         self.low_zi.fill(0)
@@ -102,7 +120,15 @@ class Deck:
     def render(self, frames, target):
         out = np.zeros((frames, 2), dtype=np.float32)
         rate = (self.scrub if time.monotonic() < self.scrub_until else 0) if self.held else (self.rate if self.playing else 0)
-        if self.effect and len(self.data):
+        if self.roll and len(self.data):
+            roll = self.roll
+            offsets = (roll["elapsed"] + np.arange(frames)*self.rate) % roll["length"]
+            positions = np.minimum(roll["start"]+offsets, len(self.data)-1)
+            ix = positions.astype(np.int64)
+            out[:] = self.read(ix, (positions-ix)[:, None])
+            roll["elapsed"] += frames*self.rate
+            self.pos = min(len(self.data)-1, roll["origin"]+roll["elapsed"])
+        elif self.effect and len(self.data):
             effect = self.effect
             t = (effect["elapsed"] + np.arange(frames)) / RATE
             origin = effect["origin"]
@@ -119,7 +145,7 @@ class Deck:
             pos = np.clip(positions, 0, len(self.data)-1)
             ix = pos.astype(np.int64)
             frac = (pos-ix)[:, None]
-            out[:] = self.data[ix]*(1-frac) + self.data[np.minimum(ix+1, len(self.data)-1)]*frac
+            out[:] = self.read(ix, frac)
             out[~valid] = 0
             if kind == "flare":
                 phase = (t*3) % 1
@@ -137,7 +163,7 @@ class Deck:
             p = np.clip(positions, 0, len(self.data) - 1)
             i = p.astype(np.int64)
             frac = (p - i)[:, None]
-            out[:] = self.data[i] * (1-frac) + self.data[np.minimum(i+1, len(self.data)-1)] * frac
+            out[:] = self.read(i, frac)
             out[~valid] = 0
             if not self.held:
                 self.pos += frames * rate
@@ -159,6 +185,7 @@ class Deck:
         upper, self.high_zi = signal.lfilter([HIGH_A], [1, -(1-HIGH_A)], out, axis=0, zi=self.high_zi)
         gains = np.power(10.0, np.array(self.eq) / 20)
         out = low*gains[0] + (upper-low)*gains[1] + (out-upper)*gains[2]
+        out = self.fx.process(out.astype(np.float32), self.bpm*self.rate)
         ramp = np.linspace(self.gain, target, frames, dtype=np.float32)
         self.gain = target
         return (out * ramp[:, None]).astype(np.float32)
@@ -203,6 +230,11 @@ class Engine:
                           ((72, 76, 79), (69, 72, 76), (74, 77, 81))]
         self.ui_voice = None
         self.ui_pos = 0
+        self.recorder = MixRecorder()
+        self.device = None
+        self.limiter = True
+        self.limit_gain = 1.0
+        self.peak = [0.0, 0.0, 0.0]
 
     def play_ui_chime(self, mode):
         with self.lock:
@@ -234,13 +266,28 @@ class Engine:
             b = self.decks[1].render(frames, self.decks[1].volume *
                 10**(self.decks[1].trim_db/20) * math.sin(self.cross*math.pi/2))
             mixed = a+b
+            self.peak[0] = float(np.max(np.abs(a)))
+            self.peak[1] = float(np.max(np.abs(b)))
             if self.ui_voice is not None:
                 count = min(frames, len(self.ui_voice)-self.ui_pos)
                 mixed[:count] += self.ui_voice[self.ui_pos:self.ui_pos+count]
                 self.ui_pos += count
                 if self.ui_pos >= len(self.ui_voice):
                     self.ui_voice = None
-            out[:] = np.clip(mixed*self.master, -1, 1)
+            mixed *= self.master
+            peak = float(np.max(np.abs(mixed)))
+            if self.limiter:
+                target = min(1.0, .95/max(peak, 1e-9))
+                if target < self.limit_gain:
+                    self.limit_gain = target
+                else:
+                    self.limit_gain += (target-self.limit_gain)*(1-math.exp(-frames/(RATE*.25)))
+                mixed *= self.limit_gain
+            else:
+                self.limit_gain = 1.0
+            out[:] = np.clip(mixed, -1, 1)
+            self.peak[2] = float(np.max(np.abs(out)))
+            self.recorder.push(out)
 
     def install(self, i, data, peaks, bpm, title, playing=False):
         # Called with the engine lock held by the controller.
@@ -250,6 +297,10 @@ class Engine:
         d.cues = [None]*4
         d.grid_origin = 0
         d.effect = None
+        d.stems = None
+        d.stem_gains = [1.0, 1.0, 1.0]
+        d.roll = d.slice_state = None
+        d.fx.reset()
         d.reset_filter()
 
     def transition(self, target, seconds):
@@ -263,8 +314,9 @@ class Engine:
 
     def start(self):
         try:
+            self.error = ""
             self.stream = sd.OutputStream(samplerate=RATE, channels=2, dtype="float32",
-                                          blocksize=512, callback=self.callback)
+                                          blocksize=512, callback=self.callback, device=self.device)
             self.stream.start()
         except Exception as e:
             self.error = str(e)
@@ -273,5 +325,32 @@ class Engine:
         if self.stream:
             self.stream.stop()
             self.stream.close()
+            self.stream = None
+        self.recorder.stop()
+
+    def set_device(self, device):
+        if device == self.device:
+            return True
+        if self.recorder.active:
+            self.error = "Остановите запись перед сменой устройства."
+            return False
+        if device is not None:
+            try:
+                sd.check_output_settings(device=device, channels=2, dtype="float32", samplerate=RATE)
+            except Exception as e:
+                self.error = str(e)
+                return False
+        previous = self.device
+        self.close()
+        self.device = device
+        self.start()
+        if self.error:
+            error = self.error
+            self.close()
+            self.device = previous
+            self.start()
+            self.error = error
+            return False
+        return True
 
 

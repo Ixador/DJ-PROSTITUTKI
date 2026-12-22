@@ -20,7 +20,10 @@ SERVICES = {
     "RUTUBE": ("rutube.ru",),
     "Одноклассники · Видео": ("ok.ru",),
     "Яндекс Диск": ("disk.yandex.ru", "yadi.sk"),
+    "YouTube": ("youtube.com", "youtu.be"),
+    "SoundCloud": ("soundcloud.com",),
 }
+SEARCH_SERVICES = ("RUTUBE", "YouTube", "SoundCloud")
 
 
 def validate_url(service, url):
@@ -78,15 +81,42 @@ def rutube_results(payload):
 class SearchWorker(QObject):
     finished = pyqtSignal(object, str)
 
-    def start(self, query):
+    def start(self, query, service):
         def run():
             try:
-                url = "https://rutube.ru/api/search/video/?" + urlencode(
-                    {"query": query, "page": 1, "limit": 20})
-                req = Request(url, headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"})
-                with urlopen(req, timeout=15) as response:
-                    data = json.load(response)
-                self.finished.emit(rutube_results(data), "")
+                if service == "RUTUBE":
+                    url = "https://rutube.ru/api/search/video/?" + urlencode(
+                        {"query": query, "page": 1, "limit": 20})
+                    req = Request(url, headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"})
+                    with urlopen(req, timeout=15) as response:
+                        data = json.load(response)
+                    results = rutube_results(data)
+                else:
+                    import yt_dlp
+                    prefix = {"YouTube": "ytsearch20:", "SoundCloud": "scsearch20:"}[service]
+                    options = {"extract_flat": True, "quiet": True, "no_warnings": True,
+                               "noprogress": True, "socket_timeout": 15, "retries": 1}
+                    deno = executable("deno")
+                    if deno:
+                        options["js_runtimes"] = {"deno": {"path": deno}}
+                    with yt_dlp.YoutubeDL(options) as ydl:
+                        response = ydl.extract_info(prefix + query, download=False)
+                    entries = response.get("entries") if isinstance(response, dict) else []
+                    results = []
+                    for entry in entries or []:
+                        if not isinstance(entry, dict) or entry.get("is_live"):
+                            continue
+                        link = entry.get("webpage_url") or entry.get("url")
+                        if service == "YouTube" and not validate_url(service, link or ""):
+                            ident = entry.get("id")
+                            link = "https://www.youtube.com/watch?v=" + ident if isinstance(ident, str) else ""
+                        if not isinstance(link, str) or not validate_url(service, link):
+                            continue
+                        title = entry.get("title")
+                        duration = entry.get("duration") or 0
+                        if isinstance(title, str) and title.strip() and (not duration or duration <= MAX_SECONDS):
+                            results.append((title.strip(), link, duration))
+                self.finished.emit(results, "")
             except Exception as e:
                 self.finished.emit([], readable_error(e))
         threading.Thread(target=run, daemon=True).start()
@@ -159,10 +189,10 @@ class Downloads(QWidget):
         self.searching = False
         layout = QVBoxLayout(self)
         layout.setContentsMargins(22, 14, 22, 14)
-        layout.addWidget(QLabel("ЗАГРУЗКА ИЗ РОССИЙСКИХ СЕРВИСОВ"))
+        layout.addWidget(QLabel("ПОИСК И ЗАГРУЗКА МУЗЫКИ"))
         row = QHBoxLayout()
         self.method = QComboBox()
-        self.method.addItems(["По названию · RUTUBE", "По ссылке"])
+        self.method.addItems(["По названию", "По ссылке"])
         self.method.currentIndexChanged.connect(self.change_method)
         row.addWidget(self.method)
         self.service = QComboBox()
@@ -207,8 +237,12 @@ class Downloads(QWidget):
     def change_method(self, index):
         by_name = index == 0
         if by_name:
-            self.service.setCurrentText("RUTUBE")
-        self.service.setEnabled(not by_name)
+            self.service.clear()
+            self.service.addItems(SEARCH_SERVICES)
+        else:
+            self.service.clear()
+            self.service.addItems(SERVICES.keys())
+        self.service.setEnabled(True)
         self.find.setVisible(by_name)
         self.results.setVisible(by_name)
         self.url.clear()
@@ -241,12 +275,14 @@ class Downloads(QWidget):
         self.method.setEnabled(False)
         self.url.setEnabled(False)
         self.find.setEnabled(False)
-        self.message.setText("Поиск в RUTUBE…")
-        self.search_worker.start(query)
+        self.service.setEnabled(False)
+        self.message.setText("Поиск · " + self.service.currentText())
+        self.search_worker.start(query, self.service.currentText())
 
     def search_finished(self, results, error):
         self.searching = False
         self.method.setEnabled(True)
+        self.service.setEnabled(True)
         self.url.setEnabled(True)
         self.find.setEnabled(True)
         self.results.clear()
@@ -279,7 +315,7 @@ class Downloads(QWidget):
                 self.message.setText("Сначала найдите и выберите запись.")
                 return
             url = item.data(Qt.ItemDataRole.UserRole)
-            service = "RUTUBE"
+            service = self.service.currentText()
         else:
             url = self.url.text().strip()
             service = self.service.currentText()

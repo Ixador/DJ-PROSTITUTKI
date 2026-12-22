@@ -7,7 +7,7 @@ import time
 from pathlib import Path
 
 from PyQt6.QtCore import Qt, QObject, QTimer, pyqtSignal, QSettings
-from PyQt6.QtGui import QFont, QIcon
+from PyQt6.QtGui import QFont, QIcon, QKeySequence, QShortcut
 from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QPushButton, QLineEdit, QComboBox, QSlider, QSplitter, QStackedWidget,
     QProgressBar, QButtonGroup, QFileDialog, QMenu)
@@ -19,6 +19,8 @@ from library_ui import Library, EXTENSIONS
 from downloads_ui import Downloads, readable_error
 from transitions import ModeButton, TransitionStack
 from auto_queue import AutoQueueView
+from studio_tools import StudioTools
+from tutorial import Tutorial
 
 
 class Workers(QObject):
@@ -118,6 +120,9 @@ class Window(QMainWindow):
         self.auto_fading = False
         self.last = time.monotonic()
         self.mode = 0
+        self.quantize = True
+        self.tools = None
+        self.tutorial = None
         self.settings = QSettings("DJ PROSTITUTKI", "Studio")
         self.motion_enabled = self.settings.value("effects/animation", True, type=bool)
         self.sound_enabled = self.settings.value("effects/sound", True, type=bool)
@@ -133,7 +138,7 @@ class Window(QMainWindow):
         bar.addWidget(brand)
         self.mode_group = QButtonGroup(self)
         self.mode_buttons = []
-        for i, text in enumerate(("Пульт диджея", "Автомикс", "Загрузка из РФ")):
+        for i, text in enumerate(("Пульт диджея", "Автомикс", "Загрузка")):
             b = ModeButton(text, i)
             b.clicked.connect(lambda checked=False, k=i: self.switch(k))
             b.setCheckable(True)
@@ -154,6 +159,14 @@ class Window(QMainWindow):
         sound.toggled.connect(self.set_sound)
         effects.setMenu(menu)
         bar.addWidget(effects)
+        tools_button = QPushButton("Инструменты ▾")
+        tools_menu = QMenu(tools_button)
+        for index, label in enumerate(("Эффекты", "Стемы", "Запись и уровни", "Аудиоустройство", "Сетка и BPM")):
+            action = tools_menu.addAction(label)
+            action.triggered.connect(lambda checked=False, k=index: self.open_tools(k))
+        tools_button.setMenu(tools_menu)
+        bar.addWidget(tools_button)
+        bar.addWidget(button("Обучение", self.open_tutorial))
         bar.addStretch()
         self.online_query = QLineEdit()
         self.online_query.setPlaceholderText("Поиск на YouTube")
@@ -224,6 +237,33 @@ class Window(QMainWindow):
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.tick)
         self.timer.start(33)
+        self.shortcuts = []
+        for key, action in (("F5", lambda: self.play(0)), ("F9", lambda: self.play(1)),
+                            ("F6", lambda: self.main_cue(0)), ("F10", lambda: self.main_cue(1)),
+                            ("F7", lambda: self.sync(0)), ("F11", lambda: self.sync(1)),
+                            ("Ctrl+1", lambda: self.switch(0)), ("Ctrl+2", lambda: self.switch(1)),
+                            ("Ctrl+3", lambda: self.switch(2))):
+            shortcut = QShortcut(QKeySequence(key), self)
+            shortcut.activated.connect(action)
+            self.shortcuts.append(shortcut)
+
+    def open_tools(self, index=0):
+        if self.tools is None:
+            self.tools = StudioTools(self)
+        self.tools.open_tab(index)
+
+    def open_tutorial(self):
+        if self.tutorial is None:
+            self.tutorial = Tutorial(self)
+        self.tutorial.show()
+        self.tutorial.raise_()
+        self.tutorial.activateWindow()
+
+    def snap(self, d, pos):
+        if not self.quantize or not d.bpm:
+            return pos
+        beat = RATE*60/d.bpm
+        return max(0, min(len(d.data)-1, d.grid_origin + round((pos-d.grid_origin)/beat)*beat))
 
     def status(self, text):
         self.info.setText(text)
@@ -528,7 +568,13 @@ class Window(QMainWindow):
             self.status("Разница темпа превышает ±16%.")
             return
         self.decks[i].pitch.setValue(pitch)
-        self.status("Темп выровнен.")
+        with self.engine.lock:
+            if self.quantize and len(d.data) and other.bpm:
+                beat = RATE*60/d.bpm
+                phase = (other.pos-other.grid_origin)/(RATE*60/other.bpm) % 1
+                current = (d.pos-d.grid_origin)/beat
+                d.pos = max(0, min(len(d.data)-1, d.grid_origin+(math.floor(current)+phase)*beat))
+        self.status("Темп и доли выровнены.")
 
     def load_sample(self, i, k):
         path, _ = QFileDialog.getOpenFileName(self, "Выберите сэмпл", "",
@@ -571,6 +617,17 @@ class Window(QMainWindow):
                 d.effect = {"kind": ("baby", "flare", "jet", "spin")[k],
                             "origin": d.pos, "elapsed": 0}
                 d.loop = False
+            elif mode in (7, 8):
+                beat = RATE*60/(d.bpm or 120)
+                base = d.grid_origin + math.floor((d.pos-d.grid_origin)/beat)*beat
+                if mode == 7:
+                    start, length = max(0, base), (.25, .5, 1, 2)[k]*beat
+                else:
+                    start, length = max(0, base + (k-1)*beat), beat
+                length = min(length, len(d.data)-start-1)
+                if length > 0:
+                    d.roll = {"start": start, "length": length, "origin": d.pos, "elapsed": 0}
+                    d.effect = None
             else:
                 self.pad(i, {1: 1, 4: 0, 5: 2, 6: 3}[mode], k)
 
@@ -578,6 +635,9 @@ class Window(QMainWindow):
         if mode == 2 and k != 3:
             with self.engine.lock:
                 self.engine.decks[i].effect = None
+        if mode in (7, 8):
+            with self.engine.lock:
+                self.engine.decks[i].roll = None
 
     def pad(self, i, mode, k):
         with self.engine.lock:
@@ -587,7 +647,7 @@ class Window(QMainWindow):
             beat = RATE*60/(d.bpm or 120)
             if mode == 0:
                 if d.cues[k] is None:
-                    d.cues[k] = d.pos
+                    d.cues[k] = self.snap(d, d.pos)
                 else:
                     d.pos, d.playing, d.loop = d.cues[k], True, False
             elif mode == 1:
@@ -597,8 +657,9 @@ class Window(QMainWindow):
                 if d.loop:
                     d.loop = False
                 else:
-                    d.loop_start = d.pos
-                    d.loop_end = min(len(d.data)-1, d.pos + (1, 2, 4, 8)[k]*beat)
+                    d.loop_start = self.snap(d, d.pos)
+                    d.loop_end = min(len(d.data)-1, d.loop_start + (1, 2, 4, 8)[k]*beat)
+                    d.pos = d.loop_start
                     d.loop = d.loop_end > d.loop_start
             else:
                 if self.fx_saved[i] is None:
