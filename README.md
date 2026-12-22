@@ -1,4 +1,8 @@
+![DJ PROSTITUTKI · Windows DJ Studio](assets/banner.svg)
+
 # DJ PROSTITUTKI
+
+**Windows · Python · PyQt6 · GPL-3.0-or-later**
 
 Нативная студия для сведения музыки на Windows. Две деки, микшер, библиотека и автомикс работают в отдельном окне на Python и PyQt6.
 
@@ -65,4 +69,4 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
 
 ## Исходный код и лицензия
 
-Код распространяется под GNU GPL версии 3 или более поздней. Сведения о компонентах приведены в [THIRD_PARTY.md](THIRD_PARTY.md). История изменений находится в [CHANGELOG.md](CHANGELOG.md).
+Код распространяется под GNU GPL версии 3 или более поздней. Сведения о компонентах приведены в [THIRD_PARTY.md](THIRD_PARTY.md), версии пакетов в [BUILD_INFO.md](BUILD_INFO.md). История изменений находится в [CHANGELOG.md](CHANGELOG.md).
