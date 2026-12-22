@@ -10,7 +10,7 @@ from PyQt6.QtCore import Qt, QObject, QTimer, pyqtSignal, QSettings
 from PyQt6.QtGui import QFont, QIcon, QKeySequence, QShortcut
 from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QPushButton, QLineEdit, QComboBox, QSlider, QSplitter, QStackedWidget,
-    QProgressBar, QButtonGroup, QFileDialog, QMenu)
+    QProgressBar, QButtonGroup, QFileDialog, QMenu, QCheckBox)
 
 from audio_engine import Engine, RATE, MAX_SECONDS, decode, analyze, executable
 from dj_widgets import button, clock_text
@@ -21,6 +21,7 @@ from transitions import ModeButton, TransitionStack
 from auto_queue import AutoQueueView
 from studio_tools import StudioTools
 from tutorial import Tutorial
+from glass_ui import GlassBackdrop, Sidebar, FadeStack, AppearancePage, stylesheet, panel, PRESETS
 
 
 class Workers(QObject):
@@ -99,8 +100,8 @@ class Window(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("DJ PROSTITUTKI • Студия")
-        self.resize(1380, 850)
-        self.setMinimumSize(1060, 720)
+        self.resize(1510, 900)
+        self.setMinimumSize(1180, 740)
         self.engine = Engine()
         self.workers = Workers()
         self.workers.done.connect(self.loaded)
@@ -126,39 +127,41 @@ class Window(QMainWindow):
         self.settings = QSettings("DJ PROSTITUTKI", "Studio")
         self.motion_enabled = self.settings.value("effects/animation", True, type=bool)
         self.sound_enabled = self.settings.value("effects/sound", True, type=bool)
+        self.preset = self.settings.value("ui/preset", "graphite")
+        if self.preset not in PRESETS:
+            self.preset = "graphite"
+        self.quantize = self.settings.value("audio/quantize", True, type=bool)
+        self.engine.limiter = self.settings.value("audio/limiter", True, type=bool)
 
-        root = QWidget()
+        root = GlassBackdrop(self.preset)
+        self.backdrop = root
         self.setCentralWidget(root)
-        layout = QVBoxLayout(root)
-        layout.setContentsMargins(8, 6, 8, 5)
-        layout.setSpacing(6)
+        outer = QHBoxLayout(root)
+        outer.setContentsMargins(12, 12, 12, 12)
+        outer.setSpacing(15)
+        self.page_titles = ("Пульт диджея", "Автомикс", "Загрузка", "Оформление", "Настройки")
+        self.sidebar = Sidebar("DJ Studio", "PROSTITUTKI · 6.0", (
+            ("◉", "Пульт диджея"), ("≋", "Автомикс"), ("↓", "Загрузка"),
+            ("◈", "Оформление"), ("⚙", "Настройки")))
+        outer.addWidget(self.sidebar)
+        self.mode_group = self.sidebar.group
+        self.mode_buttons = self.sidebar.buttons[:3]
+        self.sidebar.selected.connect(self.switch)
+        content = QWidget()
+        outer.addWidget(content, 1)
+        layout = QVBoxLayout(content)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(10)
+        self.title_label = QLabel(self.page_titles[0])
+        self.title_label.setObjectName("pageTitle")
+        layout.addWidget(self.title_label)
+        self.pages = FadeStack()
+        layout.addWidget(self.pages, 1)
+        workspace = QWidget()
+        workspace_layout = QVBoxLayout(workspace)
+        workspace_layout.setContentsMargins(0, 0, 0, 0)
+        workspace_layout.setSpacing(8)
         bar = QHBoxLayout()
-        brand = QLabel("DJ PROSTITUTKI")
-        brand.setStyleSheet("background:#dd3944;color:white;font-size:16px;font-weight:900;padding:5px 9px;")
-        bar.addWidget(brand)
-        self.mode_group = QButtonGroup(self)
-        self.mode_buttons = []
-        for i, text in enumerate(("Пульт диджея", "Автомикс", "Загрузка")):
-            b = ModeButton(text, i)
-            b.clicked.connect(lambda checked=False, k=i: self.switch(k))
-            b.setCheckable(True)
-            self.mode_group.addButton(b)
-            self.mode_buttons.append(b)
-            bar.addWidget(b)
-            if i == 0:
-                b.setChecked(True)
-        effects = QPushButton("Эффекты ▾")
-        menu = QMenu(effects)
-        motion = menu.addAction("Анимация переходов")
-        motion.setCheckable(True)
-        motion.setChecked(self.motion_enabled)
-        motion.toggled.connect(self.set_motion)
-        sound = menu.addAction("Звук переключения")
-        sound.setCheckable(True)
-        sound.setChecked(self.sound_enabled)
-        sound.toggled.connect(self.set_sound)
-        effects.setMenu(menu)
-        bar.addWidget(effects)
         tools_button = QPushButton("Инструменты ▾")
         tools_menu = QMenu(tools_button)
         for index, label in enumerate(("Эффекты", "Стемы", "Запись и уровни", "Аудиоустройство", "Сетка и BPM")):
@@ -178,13 +181,14 @@ class Window(QMainWindow):
         bar.addWidget(self.online_deck)
         bar.addWidget(button("Найти и загрузить", self.online))
         bar.addWidget(QLabel("Общая громкость"))
-        master = QSlider(Qt.Orientation.Horizontal)
+        master = self.master_slider = QSlider(Qt.Orientation.Horizontal)
         master.setRange(0, 100)
-        master.setValue(75)
+        master.setValue(self.settings.value("audio/master", 75, type=int))
+        self.engine.master = master.value()/100
         master.setFixedWidth(100)
         master.valueChanged.connect(self.master)
         bar.addWidget(master)
-        layout.addLayout(bar)
+        workspace_layout.addLayout(bar)
 
         split = QSplitter(Qt.Orientation.Vertical)
         top = QWidget()
@@ -227,10 +231,19 @@ class Window(QMainWindow):
         split.setSizes([435, 330])
         split.setStretchFactor(0, 0)
         split.setStretchFactor(1, 1)
-        layout.addWidget(split, 1)
+        workspace_layout.addWidget(split, 1)
         self.info = QLabel("Готово · Выберите папку с музыкой")
-        layout.addWidget(self.info)
-        self.setStyleSheet(STYLE)
+        self.info.setObjectName("muted")
+        workspace_layout.addWidget(self.info)
+        self.pages.addWidget(workspace)
+        self.appearance = AppearancePage(self.preset, self.motion_enabled)
+        self.appearance.preset_changed.connect(self.apply_preset)
+        self.appearance.motion_changed.connect(self.set_motion)
+        self.pages.addWidget(self.appearance)
+        # Sidebar indices 0–2 share the studio workspace.
+        self.settings_page = self.make_settings_page()
+        self.pages.addWidget(self.settings_page)
+        self.setStyleSheet(stylesheet(self.preset))
         self.engine.start()
         if self.engine.error:
             self.status("Ошибка аудиоустройства: " + self.engine.error)
@@ -251,6 +264,85 @@ class Window(QMainWindow):
         if self.tools is None:
             self.tools = StudioTools(self)
         self.tools.open_tab(index)
+
+    def apply_preset(self, preset):
+        if preset not in PRESETS:
+            return
+        self.preset = preset
+        self.settings.setValue("ui/preset", preset)
+        self.backdrop.set_preset(preset)
+        self.setStyleSheet(stylesheet(preset))
+        self.appearance.select_preset(preset)
+
+    def make_settings_page(self):
+        import sounddevice as sd
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(14)
+        audio = panel()
+        al = QVBoxLayout(audio)
+        al.setContentsMargins(18, 16, 18, 16)
+        heading = QLabel("Звук")
+        heading.setStyleSheet("font-size:20px;font-weight:700;")
+        al.addWidget(heading)
+        al.addWidget(QLabel("Устройство вывода"))
+        row = QHBoxLayout()
+        device = QComboBox()
+        device.addItem("По умолчанию", None)
+        try:
+            for i, d in enumerate(sd.query_devices()):
+                if d["max_output_channels"] >= 2:
+                    device.addItem(d["name"], i)
+        except Exception:
+            pass
+        row.addWidget(device, 1)
+        apply = button("Применить", lambda: self.apply_audio_device(device.currentData(), result))
+        row.addWidget(apply)
+        al.addLayout(row)
+        result = QLabel("")
+        result.setObjectName("muted")
+        al.addWidget(result)
+        al.addWidget(QLabel("Общая громкость"))
+        volume = QSlider(Qt.Orientation.Horizontal)
+        volume.setRange(0, 100)
+        volume.setValue(self.master_slider.value())
+        volume.valueChanged.connect(self.master_slider.setValue)
+        self.master_slider.valueChanged.connect(volume.setValue)
+        al.addWidget(volume)
+        layout.addWidget(audio)
+        behavior = panel()
+        bl = QVBoxLayout(behavior)
+        bl.setContentsMargins(18, 16, 18, 16)
+        heading = QLabel("Поведение")
+        heading.setStyleSheet("font-size:20px;font-weight:700;")
+        bl.addWidget(heading)
+        quant = QCheckBox("Привязывать метки и петли к сетке")
+        quant.setChecked(self.quantize)
+        quant.toggled.connect(self.set_quantize)
+        limiter = QCheckBox("Защита от перегрузки")
+        limiter.setChecked(self.engine.limiter)
+        limiter.toggled.connect(self.set_limiter)
+        sound = QCheckBox("Звук переключения режимов")
+        sound.setChecked(self.sound_enabled)
+        sound.toggled.connect(self.set_sound)
+        for control in (quant, limiter, sound):
+            bl.addWidget(control)
+        layout.addWidget(behavior)
+        layout.addStretch()
+        return page
+
+    def apply_audio_device(self, device, label):
+        ok = self.engine.set_device(device)
+        label.setText("Устройство подключено." if ok else self.engine.error)
+
+    def set_quantize(self, enabled):
+        self.quantize = enabled
+        self.settings.setValue("audio/quantize", enabled)
+
+    def set_limiter(self, enabled):
+        self.engine.limiter = enabled
+        self.settings.setValue("audio/limiter", enabled)
 
     def open_tutorial(self):
         if self.tutorial is None:
@@ -273,8 +365,7 @@ class Window(QMainWindow):
         self.settings.setValue("effects/animation", enabled)
         if not enabled:
             self.stack.finish_transition()
-            for b in self.mode_buttons:
-                b.clear_pulse()
+            self.pages.finish()
 
     def set_sound(self, enabled):
         self.sound_enabled = enabled
@@ -283,17 +374,18 @@ class Window(QMainWindow):
             self.engine.stop_ui_chime()
 
     def switch(self, mode):
-        if mode == self.mode:
+        if mode == self.mode or not 0 <= mode < len(self.page_titles):
             return
         if self.auto_running:
             self.stop_auto()
         self.mode = mode
-        self.mode_buttons[mode].setChecked(True)
-        self.stack.transition_to(mode, self.motion_enabled)
-        if self.motion_enabled:
-            self.mode_buttons[mode].pulse()
-        if self.sound_enabled:
-            self.engine.play_ui_chime(mode)
+        self.sidebar.select(mode)
+        self.title_label.setText(self.page_titles[mode])
+        self.pages.go(0 if mode < 3 else mode-2, self.motion_enabled)
+        if mode < 3:
+            self.stack.transition_to(mode, self.motion_enabled)
+            if self.sound_enabled:
+                self.engine.play_ui_chime(mode)
 
     def load_manual(self, path, i):
         if self.auto_running:
@@ -539,6 +631,7 @@ class Window(QMainWindow):
     def master(self, value):
         with self.engine.lock:
             self.engine.master = value/100
+        self.settings.setValue("audio/master", value)
 
     def cross(self, value):
         with self.engine.lock:

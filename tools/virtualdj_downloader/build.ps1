@@ -18,6 +18,6 @@ if (-not (Test-Path $deno)) { throw "Deno не найден." }
 New-Item -ItemType Directory -Force ".build-tools" | Out-Null
 Copy-Item -LiteralPath $ffmpeg -Destination ".build-tools\ffmpeg.exe" -Force
 Copy-Item -LiteralPath $deno -Destination ".build-tools\deno.exe" -Force
-& $Python -m PyInstaller --noconfirm --clean --distpath dist_v1_1 --onefile --noconsole --name "VirtualDJ Music Downloader" --icon app.ico --add-data "app.ico;." --add-binary ".build-tools\ffmpeg.exe;bin" --add-binary ".build-tools\deno.exe;bin" --collect-all yt_dlp --collect-all yt_dlp_ejs --exclude-module imageio_ffmpeg main.py
+& $Python -m PyInstaller --noconfirm --clean --distpath dist_v1_2 --onefile --noconsole --name "VirtualDJ Music Downloader" --icon app.ico --add-data "app.ico;." --add-binary ".build-tools\ffmpeg.exe;bin" --add-binary ".build-tools\deno.exe;bin" --collect-all yt_dlp --collect-all yt_dlp_ejs --exclude-module imageio_ffmpeg main.py
 if ($LASTEXITCODE -ne 0) { throw "Ошибка PyInstaller." }
-Write-Host "Готово: $PSScriptRoot\dist_v1_1\VirtualDJ Music Downloader.exe"
+Write-Host "Готово: $PSScriptRoot\dist_v1_2\VirtualDJ Music Downloader.exe"

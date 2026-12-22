@@ -8,6 +8,7 @@ from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QH
     QLabel, QLineEdit, QComboBox, QPushButton, QListWidget, QListWidgetItem, QProgressBar,
     QFileDialog, QSplitter, QAbstractItemView, QInputDialog)
 from downloader_core import SERVICES, Worker
+from glass_ui import GlassBackdrop, Sidebar, FadeStack, AppearancePage, stylesheet, panel, PRESETS
 
 
 class Banner(QWidget):
@@ -69,20 +70,42 @@ class Window(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("VirtualDJ · Music Downloader")
-        self.resize(930, 670)
-        self.setMinimumSize(720, 490)
+        self.resize(1100, 730)
+        self.setMinimumSize(860, 560)
         self.settings = QSettings("DJ PROSTITUTKI", "VirtualDJ Downloader")
         self.worker = Worker()
         self.worker.searched.connect(self.search_done)
         self.worker.progress.connect(self.progress)
         self.worker.downloaded.connect(self.download_done)
         self.searching = self.downloading = self.closing = False
-        root = QWidget()
+        self.preset = self.settings.value("ui/preset", "graphite")
+        if self.preset not in PRESETS:
+            self.preset = "graphite"
+        self.motion = self.settings.value("ui/motion", True, type=bool)
+        root = self.backdrop = GlassBackdrop(self.preset)
         self.setCentralWidget(root)
-        layout = QVBoxLayout(root)
-        layout.setContentsMargins(12, 12, 12, 12)
+        outer = QHBoxLayout(root)
+        outer.setContentsMargins(12, 12, 12, 12)
+        outer.setSpacing(15)
+        self.sidebar = Sidebar("Downloader", "Music · 1.2", (
+            ("⌕", "Поиск"), ("≋", "Скачанные"), ("◈", "Оформление"), ("⚙", "Настройки")))
+        outer.addWidget(self.sidebar)
+        content = QWidget()
+        outer.addWidget(content, 1)
+        layout = QVBoxLayout(content)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(10)
+        self.titles = ("Поиск музыки", "Скачанные треки", "Оформление", "Настройки")
+        self.title = QLabel(self.titles[0])
+        self.title.setObjectName("pageTitle")
+        layout.addWidget(self.title)
+        self.pages = FadeStack()
+        layout.addWidget(self.pages, 1)
+        self.sidebar.selected.connect(self.switch_page)
+        search_page = QWidget()
+        layout = QVBoxLayout(search_page)
+        layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(9)
-        layout.addWidget(Banner())
         row = QHBoxLayout()
         self.service = QComboBox()
         self.service.addItems(SERVICES)
@@ -96,10 +119,9 @@ class Window(QMainWindow):
         self.find = action("Найти", self.search)
         row.addWidget(self.find)
         layout.addLayout(row)
-        splitter = QSplitter(Qt.Orientation.Horizontal)
-        left = QWidget()
+        left = panel()
         ll = QVBoxLayout(left)
-        ll.setContentsMargins(0, 0, 0, 0)
+        ll.setContentsMargins(16, 16, 16, 16)
         ll.addWidget(QLabel("РЕЗУЛЬТАТЫ"))
         self.results = QListWidget()
         self.results.itemDoubleClicked.connect(lambda _: self.download())
@@ -110,17 +132,7 @@ class Window(QMainWindow):
         row.addWidget(self.fetch)
         row.addWidget(action("Открыть на сайте", self.open_result))
         ll.addLayout(row)
-        splitter.addWidget(left)
-        right = QWidget()
-        rl = QVBoxLayout(right)
-        rl.setContentsMargins(0, 0, 0, 0)
-        rl.addWidget(QLabel("СКАЧАННЫЕ ТРЕКИ"))
-        self.files = FileList()
-        rl.addWidget(self.files, 1)
-        rl.addWidget(action("Открыть папку", self.open_folder))
-        splitter.addWidget(right)
-        splitter.setSizes([540, 300])
-        layout.addWidget(splitter, 1)
+        layout.addWidget(left, 1)
         row = QHBoxLayout()
         row.addWidget(QLabel("Папка"))
         self.folder = QLineEdit()
@@ -148,11 +160,75 @@ class Window(QMainWindow):
         hint.setWordWrap(True)
         hint.setStyleSheet("color:#96a9b9;")
         layout.addWidget(hint)
+        self.pages.addWidget(search_page)
+        history = panel()
+        hl = QVBoxLayout(history)
+        hl.setContentsMargins(18, 18, 18, 18)
+        hl.addWidget(QLabel("История загрузок"))
+        self.files = FileList()
+        hl.addWidget(self.files, 1)
+        hl.addWidget(action("Открыть папку", self.open_folder))
+        self.pages.addWidget(history)
+        self.appearance = AppearancePage(self.preset, self.motion)
+        self.appearance.preset_changed.connect(self.apply_preset)
+        self.appearance.motion_changed.connect(self.set_motion)
+        self.pages.addWidget(self.appearance)
+        self.pages.addWidget(self.make_settings_page())
         self.shortcut = QShortcut(QKeySequence("Ctrl+S"), self)
         self.shortcut.activated.connect(self.download)
         self.restore_files()
-        self.setStyleSheet(STYLE)
+        self.setStyleSheet(stylesheet(self.preset))
         self.service_changed(self.service.currentText())
+
+    def switch_page(self, index):
+        self.sidebar.select(index)
+        self.title.setText(self.titles[index])
+        self.pages.go(index, self.motion)
+
+    def apply_preset(self, preset):
+        if preset not in PRESETS:
+            return
+        self.preset = preset
+        self.settings.setValue("ui/preset", preset)
+        self.backdrop.set_preset(preset)
+        self.setStyleSheet(stylesheet(preset))
+        self.appearance.select_preset(preset)
+
+    def set_motion(self, enabled):
+        self.motion = enabled
+        self.settings.setValue("ui/motion", enabled)
+        if not enabled:
+            self.pages.finish()
+
+    def make_settings_page(self):
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(12)
+        frame = panel()
+        form = QVBoxLayout(frame)
+        form.setContentsMargins(18, 18, 18, 18)
+        heading = QLabel("Загрузка файлов")
+        heading.setStyleSheet("font-size:20px;font-weight:700;")
+        form.addWidget(heading)
+        form.addWidget(QLabel("Папка сохранения"))
+        row = QHBoxLayout()
+        folder = QLineEdit(self.folder.text())
+        folder.textChanged.connect(self.folder.setText)
+        self.folder.textChanged.connect(folder.setText)
+        row.addWidget(folder, 1)
+        row.addWidget(action("Выбрать…", self.choose))
+        form.addLayout(row)
+        form.addWidget(QLabel("Формат по умолчанию"))
+        fmt = QComboBox()
+        fmt.addItems(["mp3", "wav"])
+        fmt.setCurrentText(self.format.currentText())
+        fmt.currentTextChanged.connect(self.format.setCurrentText)
+        self.format.currentTextChanged.connect(fmt.setCurrentText)
+        form.addWidget(fmt)
+        layout.addWidget(frame)
+        layout.addStretch()
+        return page
 
     def service_changed(self, service):
         if hasattr(self, "fetch"):

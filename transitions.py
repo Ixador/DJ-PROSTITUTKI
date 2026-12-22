@@ -3,7 +3,7 @@ from PyQt6.QtCore import Qt, QVariantAnimation, QEasingCurve, QRectF, QPointF
 from PyQt6.QtGui import QColor, QPainter, QPainterPath, QLinearGradient, QPen
 from PyQt6.QtWidgets import QWidget, QStackedWidget, QPushButton
 
-COLORS = (("#27c6d9", "#6e9cff"), ("#a587ff", "#e76cac"), ("#f3a965", "#ef6e91"))
+COLORS = (("#cfd4dc", "#ffffff"), ("#aeb9ca", "#dce3ed"), ("#aeb0b6", "#e2e3e7"))
 
 
 def tint(hex_color, alpha):

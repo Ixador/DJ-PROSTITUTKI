@@ -1,5 +1,5 @@
 ﻿#define AppName "DJ PROSTITUTKI"
-#define AppVersion "5.0.0"
+#define AppVersion "6.0.0"
 #define AppExeName "DJ PROSTITUTKI.exe"
 
 [Setup]
@@ -12,7 +12,7 @@ DefaultDirName={localappdata}\Programs\DJ PROSTITUTKI
 DefaultGroupName=DJ PROSTITUTKI
 PrivilegesRequired=lowest
 OutputDir=installer
-OutputBaseFilename=DJ_PROSTITUTKI_Setup
+OutputBaseFilename=DJ_PROSTITUTKI_Setup_6.0.0
 SetupIconFile=app.ico
 LicenseFile=LICENSE
 UninstallDisplayIcon={app}\{#AppExeName}
@@ -24,7 +24,7 @@ WizardStyle=modern
 Name: "desktopicon"; Description: "Создать ярлык на рабочем столе"; GroupDescription: "Дополнительные ярлыки:"
 
 [Files]
-Source: "dist_v5\{#AppExeName}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "dist_v6\{#AppExeName}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "THIRD_PARTY.md"; DestDir: "{app}"; Flags: ignoreversion
 

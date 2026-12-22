@@ -8,8 +8,8 @@ from PyQt6.QtWidgets import (QWidget, QFrame, QVBoxLayout, QHBoxLayout, QLabel,
 from dj_widgets import Platter, Knob, button, clock_text
 from audio_engine import RATE
 
-A_COLOR = "#27c6d9"
-B_COLOR = "#f36a72"
+A_COLOR = "#dedfe3"
+B_COLOR = "#9ca4b1"
 
 
 class Overview(QWidget):
