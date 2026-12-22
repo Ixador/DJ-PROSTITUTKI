@@ -76,6 +76,7 @@ class Deck:
         self.playing = False
         self.rate = 1.0
         self.volume = 0.8
+        self.trim_db = 0.0
         self.eq = [0.0, 0.0, 0.0]
         self.gain = 0.0
         self.held = False
@@ -167,6 +168,26 @@ LOW_A = 1 - math.exp(-2 * math.pi * 250 / RATE)
 HIGH_A = 1 - math.exp(-2 * math.pi * 2500 / RATE)
 
 
+def make_ui_chime(notes):
+    duration = .46
+    t = np.arange(int(RATE*duration), dtype=np.float64) / RATE
+    stereo = np.zeros((len(t), 2), dtype=np.float64)
+    for n, note in enumerate(notes):
+        local = t - n*.055
+        active = local >= 0
+        u = np.maximum(0, local)
+        freq = 440 * 2 ** ((note-69)/12)
+        attack = np.minimum(1, u/.012)
+        tail = np.minimum(1, np.maximum(0, duration-t)/.075)
+        env = active * attack * tail * np.exp(-u*9)
+        tone = (np.sin(2*np.pi*freq*u) + .22*np.sin(2*np.pi*freq*2*u)
+                + .06*np.sin(2*np.pi*freq*3*u)) * env * .022
+        pan = .25 + .25*n
+        stereo[:, 0] += tone*math.sqrt(1-pan)
+        stereo[:, 1] += tone*math.sqrt(pan)
+    return stereo.astype(np.float32)
+
+
 class Engine:
     def __init__(self):
         self.decks = [Deck(), Deck()]
@@ -178,6 +199,19 @@ class Engine:
         self.xruns = 0
         self.fade = None
         self.fade_done = False
+        self.ui_chimes = [make_ui_chime(notes) for notes in
+                          ((72, 76, 79), (69, 72, 76), (74, 77, 81))]
+        self.ui_voice = None
+        self.ui_pos = 0
+
+    def play_ui_chime(self, mode):
+        with self.lock:
+            self.ui_voice = self.ui_chimes[mode]
+            self.ui_pos = 0
+
+    def stop_ui_chime(self):
+        with self.lock:
+            self.ui_voice = None
 
     def callback(self, out, frames, timing, status):
         if status:
@@ -195,9 +229,18 @@ class Engine:
                     self.fade_done = True
                 else:
                     self.fade = (start, end, total, elapsed, old)
-            a = self.decks[0].render(frames, self.decks[0].volume * math.cos(self.cross*math.pi/2))
-            b = self.decks[1].render(frames, self.decks[1].volume * math.sin(self.cross*math.pi/2))
-            out[:] = np.clip((a+b)*self.master, -1, 1)
+            a = self.decks[0].render(frames, self.decks[0].volume *
+                10**(self.decks[0].trim_db/20) * math.cos(self.cross*math.pi/2))
+            b = self.decks[1].render(frames, self.decks[1].volume *
+                10**(self.decks[1].trim_db/20) * math.sin(self.cross*math.pi/2))
+            mixed = a+b
+            if self.ui_voice is not None:
+                count = min(frames, len(self.ui_voice)-self.ui_pos)
+                mixed[:count] += self.ui_voice[self.ui_pos:self.ui_pos+count]
+                self.ui_pos += count
+                if self.ui_pos >= len(self.ui_voice):
+                    self.ui_voice = None
+            out[:] = np.clip(mixed*self.master, -1, 1)
 
     def install(self, i, data, peaks, bpm, title, playing=False):
         # Called with the engine lock held by the controller.

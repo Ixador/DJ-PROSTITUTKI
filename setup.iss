@@ -1,5 +1,5 @@
 ﻿#define AppName "DJ PROSTITUTKI"
-#define AppVersion "3.0.0"
+#define AppVersion "4.0.0"
 #define AppExeName "DJ PROSTITUTKI.exe"
 
 [Setup]
@@ -23,7 +23,7 @@ WizardStyle=modern
 Name: "desktopicon"; Description: "Создать ярлык на рабочем столе"; GroupDescription: "Дополнительные ярлыки:"
 
 [Files]
-Source: "dist\{#AppExeName}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "dist_v4\{#AppExeName}"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExeName}"

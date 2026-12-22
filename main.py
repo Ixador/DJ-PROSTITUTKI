@@ -6,17 +6,19 @@ import threading
 import time
 from pathlib import Path
 
-from PyQt6.QtCore import Qt, QObject, QTimer, pyqtSignal, QPropertyAnimation, QEasingCurve
+from PyQt6.QtCore import Qt, QObject, QTimer, pyqtSignal, QSettings
 from PyQt6.QtGui import QFont, QIcon
 from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QPushButton, QLineEdit, QComboBox, QSlider, QSplitter, QStackedWidget,
-    QGraphicsOpacityEffect, QProgressBar, QButtonGroup, QFileDialog)
+    QProgressBar, QButtonGroup, QFileDialog, QMenu)
 
 from audio_engine import Engine, RATE, MAX_SECONDS, decode, analyze, executable
 from dj_widgets import button, clock_text
 from studio_ui import DeckView, Mixer, Overview, A_COLOR, B_COLOR
 from library_ui import Library, EXTENSIONS
-from downloads_ui import Downloads
+from downloads_ui import Downloads, readable_error
+from transitions import ModeButton, TransitionStack
+from auto_queue import AutoQueueView
 
 
 class Workers(QObject):
@@ -29,7 +31,7 @@ class Workers(QObject):
                     import yt_dlp
                     with tempfile.TemporaryDirectory(prefix="dj_studio_") as folder:
                         opts = {"format": "bestaudio/best", "noplaylist": True,
-                            "outtmpl": str(Path(folder)/"track.%(ext)s"), "quiet": True,
+                            "outtmpl": str(Path(folder)/"track.%(ext)s"), "quiet": True, "noprogress": True,
                             "no_warnings": True, "socket_timeout": 20, "max_filesize": 200_000_000,
                             "match_filter": yt_dlp.utils.match_filter_func(f"!is_live & duration <= {MAX_SECONDS}")}
                         deno = executable("deno")
@@ -37,10 +39,16 @@ class Workers(QObject):
                             opts["js_runtimes"] = {"deno": {"path": deno}}
                         with yt_dlp.YoutubeDL(opts) as ydl:
                             result = ydl.extract_info("ytsearch1:" + source, download=True)
-                            item = next((x for x in result.get("entries", []) if x), None)
-                            if not item:
+                            entries = result.get("entries") if isinstance(result, dict) else None
+                            item = next((x for x in (entries or []) if isinstance(x, dict)), None)
+                            if item is None:
                                 raise ValueError("Трек не найден или недоступен.")
-                            data = decode(ydl.prepare_filename(item))
+                            downloads = item.get("requested_downloads") or []
+                            first = downloads[0] if downloads and isinstance(downloads[0], dict) else {}
+                            filename = first.get("filepath") or item.get("filepath") or ydl.prepare_filename(item)
+                            if not filename or not Path(filename).is_file():
+                                raise ValueError("Аудиофайл не получен. Попробуйте другой запрос.")
+                            data = decode(filename)
                             title = item.get("title") or source
                 else:
                     data = decode(source)
@@ -48,7 +56,7 @@ class Workers(QObject):
                 peaks, bpm = analyze(data)
                 self.done.emit(token, data, peaks, bpm, title, "")
             except Exception as e:
-                self.done.emit(token, None, None, 0, "", str(e))
+                self.done.emit(token, None, None, 0, "", readable_error(e))
         threading.Thread(target=run, daemon=True).start()
 
 
@@ -59,7 +67,6 @@ class AutoPage(QWidget):
         super().__init__()
         layout = QVBoxLayout(self)
         layout.setContentsMargins(25, 16, 25, 16)
-        layout.addStretch()
         layout.addWidget(QLabel("АВТОМАТИЧЕСКОЕ СВЕДЕНИЕ"))
         self.current = QLabel("Выберите порядок треков в очереди")
         self.current.setStyleSheet("font-size:22px;font-weight:600;color:#e5e8eb;")
@@ -70,6 +77,9 @@ class AutoPage(QWidget):
         self.progress.setRange(0, 1000)
         self.progress.setTextVisible(False)
         layout.addWidget(self.progress)
+        layout.addWidget(QLabel("ОЧЕРЕДЬ · Перетаскивайте строки для смены порядка"))
+        self.queue_view = AutoQueueView()
+        layout.addWidget(self.queue_view, 1)
         row = QHBoxLayout()
         row.addWidget(QLabel("Длительность перехода"))
         self.duration = QComboBox()
@@ -81,7 +91,6 @@ class AutoPage(QWidget):
         row.addWidget(button("■ Стоп", self.stop.emit))
         row.addStretch()
         layout.addLayout(row)
-        layout.addStretch()
 
 
 class Window(QMainWindow):
@@ -109,7 +118,9 @@ class Window(QMainWindow):
         self.auto_fading = False
         self.last = time.monotonic()
         self.mode = 0
-        self.anim = None
+        self.settings = QSettings("DJ PROSTITUTKI", "Studio")
+        self.motion_enabled = self.settings.value("effects/animation", True, type=bool)
+        self.sound_enabled = self.settings.value("effects/sound", True, type=bool)
 
         root = QWidget()
         self.setCentralWidget(root)
@@ -121,13 +132,28 @@ class Window(QMainWindow):
         brand.setStyleSheet("background:#dd3944;color:white;font-size:16px;font-weight:900;padding:5px 9px;")
         bar.addWidget(brand)
         self.mode_group = QButtonGroup(self)
+        self.mode_buttons = []
         for i, text in enumerate(("Пульт диджея", "Автомикс", "Загрузка из РФ")):
-            b = button(text, lambda checked=False, k=i: self.switch(k))
+            b = ModeButton(text, i)
+            b.clicked.connect(lambda checked=False, k=i: self.switch(k))
             b.setCheckable(True)
             self.mode_group.addButton(b)
+            self.mode_buttons.append(b)
             bar.addWidget(b)
             if i == 0:
                 b.setChecked(True)
+        effects = QPushButton("Эффекты ▾")
+        menu = QMenu(effects)
+        motion = menu.addAction("Анимация переходов")
+        motion.setCheckable(True)
+        motion.setChecked(self.motion_enabled)
+        motion.toggled.connect(self.set_motion)
+        sound = menu.addAction("Звук переключения")
+        sound.setCheckable(True)
+        sound.setChecked(self.sound_enabled)
+        sound.toggled.connect(self.set_sound)
+        effects.setMenu(menu)
+        bar.addWidget(effects)
         bar.addStretch()
         self.online_query = QLineEdit()
         self.online_query.setPlaceholderText("Поиск на YouTube")
@@ -152,7 +178,7 @@ class Window(QMainWindow):
         tl = QVBoxLayout(top)
         tl.setContentsMargins(0, 0, 0, 0)
         tl.setSpacing(5)
-        self.stack = QStackedWidget()
+        self.stack = TransitionStack()
         dj = QWidget()
         dl = QVBoxLayout(dj)
         dl.setContentsMargins(0, 0, 0, 0)
@@ -183,6 +209,7 @@ class Window(QMainWindow):
         split.addWidget(top)
         self.library = Library()
         self.library.load.connect(self.load_manual)
+        self.auto_page.queue_view.bind(self.library.queue)
         split.addWidget(self.library)
         split.setSizes([435, 330])
         split.setStretchFactor(0, 0)
@@ -201,28 +228,32 @@ class Window(QMainWindow):
     def status(self, text):
         self.info.setText(text)
 
+    def set_motion(self, enabled):
+        self.motion_enabled = enabled
+        self.settings.setValue("effects/animation", enabled)
+        if not enabled:
+            self.stack.finish_transition()
+            for b in self.mode_buttons:
+                b.clear_pulse()
+
+    def set_sound(self, enabled):
+        self.sound_enabled = enabled
+        self.settings.setValue("effects/sound", enabled)
+        if not enabled:
+            self.engine.stop_ui_chime()
+
     def switch(self, mode):
         if mode == self.mode:
             return
         if self.auto_running:
             self.stop_auto()
-        if self.anim:
-            self.anim.stop()
-            self.stack.currentWidget().setGraphicsEffect(None)
-            self.anim.deleteLater()
-            self.anim = None
         self.mode = mode
-        self.stack.setCurrentIndex(mode)
-        page = self.stack.currentWidget()
-        effect = QGraphicsOpacityEffect(page)
-        page.setGraphicsEffect(effect)
-        self.anim = QPropertyAnimation(effect, b"opacity", self)
-        self.anim.setDuration(240)
-        self.anim.setStartValue(.15)
-        self.anim.setEndValue(1.0)
-        self.anim.setEasingCurve(QEasingCurve.Type.InOutCubic)
-        self.anim.finished.connect(lambda: page.setGraphicsEffect(None))
-        self.anim.start()
+        self.mode_buttons[mode].setChecked(True)
+        self.stack.transition_to(mode, self.motion_enabled)
+        if self.motion_enabled:
+            self.mode_buttons[mode].pulse()
+        if self.sound_enabled:
+            self.engine.play_ui_chime(mode)
 
     def load_manual(self, path, i):
         if self.auto_running:
@@ -342,10 +373,12 @@ class Window(QMainWindow):
                 d.held = False
                 d.rate = 1
                 d.volume = .8
+                d.trim_db = 0
                 d.eq = [0.0, 0.0, 0.0]
         for i in range(2):
             self.decks[i].pitch.setValue(0)
             self.mixer.volumes[i].setValue(80)
+            self.mixer.trim_knobs[i].setValue(0)
             for knob in self.mixer.eq_knobs[i]:
                 knob.setValue(0)
             self.fx_saved[i] = None
@@ -453,6 +486,11 @@ class Window(QMainWindow):
     def volume(self, i, value):
         with self.engine.lock:
             self.engine.decks[i].volume = value/100
+
+    def trim(self, i, value, knob):
+        with self.engine.lock:
+            self.engine.decks[i].trim_db = value
+        knob.setToolTip(f"Усиление деки · {value:+d} дБ")
 
     def eq(self, i, band, value):
         with self.engine.lock:
@@ -623,6 +661,9 @@ QSlider::handle:vertical { height:13px; margin:0 -6px; background:#686e73; borde
 QSplitter::handle { background:#45484c; }
 QProgressBar { background:#17191b; border:1px solid #494c50; border-radius:3px; min-height:9px; }
 QProgressBar::chunk { background:#27c6d9; }
+QListWidget#autoQueue { background:#191f23; border:1px dashed #52717c; border-radius:7px;
+ padding:4px; selection-background-color:#246777; }
+QListWidget#autoQueue::item { min-height:23px; padding-left:6px; }
 QFrame#deck QPushButton#performancePad {
  background:#303941; border:1px solid #53616b; border-radius:6px;
  color:#e4edf0; font-weight:600; padding:4px;

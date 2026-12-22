@@ -261,13 +261,23 @@ class Mixer(QFrame):
         grid = QGridLayout()
         grid.setSpacing(2)
         self.volumes = []
+        self.trim_knobs = []
         self.eq_knobs = [[], []]
         for i, color in enumerate((A_COLOR, B_COLOR)):
             s = vertical_slider(0, 100, 80)
             s.valueChanged.connect(lambda v, k=i: window.volume(k, v))
-            grid.addWidget(s, 1, 0 if i == 0 else 3, 3, 1, Qt.AlignmentFlag.AlignHCenter)
+            grid.addWidget(s, 1, 0 if i == 0 else 3, 4, 1, Qt.AlignmentFlag.AlignHCenter)
             self.volumes.append(s)
             grid.addWidget(QLabel("АБ"[i]), 0, i+1, Qt.AlignmentFlag.AlignHCenter)
+            trim_box = QVBoxLayout()
+            trim_box.setSpacing(0)
+            trim = Knob(-12, 12, 0, color)
+            trim.setToolTip("Усиление деки · 0 дБ")
+            trim.valueChanged.connect(lambda v, k=i, knob=trim: window.trim(k, v, knob))
+            trim_box.addWidget(trim, 0, Qt.AlignmentFlag.AlignHCenter)
+            trim_box.addWidget(QLabel("Гейн · дБ"), 0, Qt.AlignmentFlag.AlignHCenter)
+            grid.addLayout(trim_box, 1, i+1)
+            self.trim_knobs.append(trim)
             for j, name in enumerate(("Верх", "Серед.", "Низ")):
                 box = QVBoxLayout()
                 box.setSpacing(0)
@@ -279,7 +289,7 @@ class Mixer(QFrame):
                 self.eq_knobs[i].append(knob)
                 box.addWidget(knob, 0, Qt.AlignmentFlag.AlignHCenter)
                 box.addWidget(QLabel(name), 0, Qt.AlignmentFlag.AlignHCenter)
-                grid.addLayout(box, j+1, i+1)
+                grid.addLayout(box, j+2, i+1)
         layout.addLayout(grid, 1)
         self.cross = QSlider(Qt.Orientation.Horizontal)
         self.cross.setRange(0, 1000)
