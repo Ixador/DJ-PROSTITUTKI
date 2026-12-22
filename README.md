@@ -4,6 +4,8 @@
 
 **Windows · Python · PyQt6 · GPL-3.0-or-later**
 
+[Смотреть ролик для TikTok](media/DJ_PROSTITUTKI_TikTok.mp4) · [Загрузчик для VirtualDJ](tools/virtualdj_downloader/README.md)
+
 Нативная студия для сведения музыки на Windows. Две деки, микшер, библиотека и автомикс работают в отдельном окне на Python и PyQt6.
 
 ## Установка

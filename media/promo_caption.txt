@@ -1,0 +1,5 @@
+DJ PROSTITUTKI — моя DJ-студия для Windows 🎛️
+Две деки, микшер, пэды, автомикс и поиск музыки.
+Исходный код на GitHub — ссылка в профиле.
+
+#DJ #DJSoftware #Python #Windows #OpenSource #Музыка #Диджей
