@@ -1,461 +1,187 @@
 import math
 import os
-import shutil
-import subprocess
 import sys
 import tempfile
 import threading
 import time
-import wave
 from pathlib import Path
 
-import numpy as np
-import sounddevice as sd
-from scipy import signal
-from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QObject, QRectF, QPointF
-from PyQt6.QtGui import QColor, QPainter, QPen, QFont, QIcon
-from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
-    QHBoxLayout, QLabel, QPushButton, QLineEdit, QComboBox, QFileDialog,
-    QSlider, QFrame, QGridLayout, QMessageBox, QDial)
+from PyQt6.QtCore import Qt, QObject, QTimer, pyqtSignal, QPropertyAnimation, QEasingCurve
+from PyQt6.QtGui import QFont, QIcon
+from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
+    QLabel, QPushButton, QLineEdit, QComboBox, QSlider, QSplitter, QStackedWidget,
+    QGraphicsOpacityEffect, QProgressBar, QButtonGroup)
 
-RATE = 44100
-MAX_SECONDS = 900
-BG = "#0b101b"
-PANEL = "#151e2d"
-TEXT = "#e5edf7"
-MUTED = "#91a4be"
-CYAN = "#24e0da"
-PINK = "#fb5da8"
-CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+from audio_engine import Engine, RATE, MAX_SECONDS, decode, analyze, executable
+from dj_widgets import button, clock_text
+from studio_ui import DeckView, Mixer, Overview, A_COLOR, B_COLOR
+from library_ui import Library, EXTENSIONS
 
 
-def executable(name):
-    root = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
-    for p in (root / "bin" / (name + ".exe"), root / (name + ".exe")):
-        if p.is_file():
-            return str(p)
-    if name == "ffmpeg":
-        import imageio_ffmpeg
-        return imageio_ffmpeg.get_ffmpeg_exe()
-    return shutil.which(name)
+class Workers(QObject):
+    done = pyqtSignal(str, object, object, float, str, str)
+
+    def load(self, token, source, online=False):
+        def run():
+            try:
+                if online:
+                    import yt_dlp
+                    with tempfile.TemporaryDirectory(prefix="dj_studio_") as folder:
+                        opts = {"format": "bestaudio/best", "noplaylist": True,
+                            "outtmpl": str(Path(folder)/"track.%(ext)s"), "quiet": True,
+                            "no_warnings": True, "socket_timeout": 20, "max_filesize": 200_000_000,
+                            "match_filter": yt_dlp.utils.match_filter_func(f"!is_live & duration <= {MAX_SECONDS}")}
+                        deno = executable("deno")
+                        if deno:
+                            opts["js_runtimes"] = {"deno": {"path": deno}}
+                        with yt_dlp.YoutubeDL(opts) as ydl:
+                            result = ydl.extract_info("ytsearch1:" + source, download=True)
+                            item = next((x for x in result.get("entries", []) if x), None)
+                            if not item:
+                                raise ValueError("Трек не найден или недоступен.")
+                            data = decode(ydl.prepare_filename(item))
+                            title = item.get("title") or source
+                else:
+                    data = decode(source)
+                    title = Path(source).stem
+                peaks, bpm = analyze(data)
+                self.done.emit(token, data, peaks, bpm, title, "")
+            except Exception as e:
+                self.done.emit(token, None, None, 0, "", str(e))
+        threading.Thread(target=run, daemon=True).start()
 
 
-def decode(path):
-    cmd = [executable("ffmpeg"), "-v", "error", "-nostdin", "-i", str(path),
-           "-t", str(MAX_SECONDS + 1), "-vn", "-f", "f32le", "-acodec",
-           "pcm_f32le", "-ac", "2", "-ar", str(RATE), "pipe:1"]
-    result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            creationflags=CREATE_NO_WINDOW, check=True)
-    data = np.frombuffer(result.stdout, dtype="<f4").reshape(-1, 2).copy()
-    if not len(data) or len(data) > RATE * MAX_SECONDS:
-        raise ValueError("Пустой трек или длительность более 15 минут.")
-    np.nan_to_num(data, copy=False)
-    np.clip(data, -1, 1, out=data)
-    return data
-
-
-def analyze(data):
-    mono = data.mean(axis=1)
-    edges = np.linspace(0, len(mono), 401, dtype=int)
-    peaks = np.array([np.max(np.abs(mono[a:b])) if b > a else 0
-                      for a, b in zip(edges[:-1], edges[1:])])
-    hop = 512
-    n = len(mono) // hop
-    bpm = 0.0
-    if n > 100:
-        energy = np.sqrt(np.mean(mono[:n * hop].reshape(n, hop) ** 2, axis=1))
-        onset = np.maximum(0, np.diff(energy))
-        corr = signal.correlate(onset, onset, method="fft", mode="full")[len(onset)-1:]
-        lo, hi = int(60 * RATE / hop / 180), int(60 * RATE / hop / 75)
-        if len(corr) > hi and np.max(corr[lo:hi]) > 1e-8:
-            lag = lo + int(np.argmax(corr[lo:hi]))
-            bpm = round(60 * RATE / hop / lag, 1)
-    return peaks, bpm
-
-
-class Deck:
+class AutoPage(QWidget):
+    start = pyqtSignal()
+    stop = pyqtSignal()
     def __init__(self):
-        self.data = np.empty((0, 2), dtype=np.float32)
-        self.pos = 0.0
-        self.playing = False
-        self.rate = 1.0
-        self.volume = 0.8
-        self.eq = [0.0, 0.0, 0.0]
-        self.gain = 0.0
-        self.held = False
-        self.scrub = 0.0
-        self.scrub_until = 0.0
-        self.loop = False
-        self.loop_start = self.loop_end = 0.0
-        self.cues = [None] * 4
-        self.low_zi = np.zeros((1, 2))
-        self.high_zi = np.zeros((1, 2))
-        self.bpm = 0.0
-        self.peaks = np.zeros(400)
-        self.title = "Нет трека"
-
-    def reset_filter(self):
-        self.low_zi.fill(0)
-        self.high_zi.fill(0)
-
-    def render(self, frames, target):
-        out = np.zeros((frames, 2), dtype=np.float32)
-        if not len(self.data):
-            return out
-        rate = (self.scrub if time.monotonic() < self.scrub_until else 0) if self.held else (self.rate if self.playing else 0)
-        if rate:
-            positions = self.pos + np.arange(frames) * rate
-            if self.loop and not self.held and self.loop_end > self.loop_start:
-                positions = self.loop_start + (positions - self.loop_start) % (self.loop_end - self.loop_start)
-            valid = (positions >= 0) & (positions < len(self.data) - 1)
-            p = np.clip(positions, 0, len(self.data) - 1)
-            i = p.astype(np.int64)
-            frac = (p - i)[:, None]
-            out[:] = self.data[i] * (1-frac) + self.data[np.minimum(i+1, len(self.data)-1)] * frac
-            out[~valid] = 0
-            if not self.held:
-                self.pos += frames * rate
-            if self.loop and not self.held and self.loop_end > self.loop_start:
-                self.pos = self.loop_start + (self.pos-self.loop_start) % (self.loop_end-self.loop_start)
-            elif self.pos >= len(self.data)-1 or self.pos < 0:
-                self.pos = min(max(self.pos, 0), len(self.data)-1)
-                self.playing = False
-        # Two one-pole crossovers split the signal into three complementary bands.
-        low, self.low_zi = signal.lfilter([LOW_A], [1, -(1-LOW_A)], out, axis=0, zi=self.low_zi)
-        upper, self.high_zi = signal.lfilter([HIGH_A], [1, -(1-HIGH_A)], out, axis=0, zi=self.high_zi)
-        gains = np.power(10.0, np.array(self.eq) / 20)
-        out = low*gains[0] + (upper-low)*gains[1] + (out-upper)*gains[2]
-        ramp = np.linspace(self.gain, target, frames, dtype=np.float32)
-        self.gain = target
-        return (out * ramp[:, None]).astype(np.float32)
-
-
-LOW_A = 1 - math.exp(-2 * math.pi * 250 / RATE)
-HIGH_A = 1 - math.exp(-2 * math.pi * 2500 / RATE)
-
-
-class Engine:
-    def __init__(self):
-        self.decks = [Deck(), Deck()]
-        self.lock = threading.RLock()
-        self.cross = 0.5
-        self.master = 0.75
-        self.stream = None
-        self.error = ""
-        self.xruns = 0
-
-    def callback(self, out, frames, timing, status):
-        if status:
-            self.xruns += 1
-        with self.lock:
-            # Equal-power crossfade.
-            a = self.decks[0].render(frames, self.decks[0].volume * math.cos(self.cross*math.pi/2))
-            b = self.decks[1].render(frames, self.decks[1].volume * math.sin(self.cross*math.pi/2))
-            out[:] = np.clip((a+b)*self.master, -1, 1)
-
-    def start(self):
-        try:
-            self.stream = sd.OutputStream(samplerate=RATE, channels=2, dtype="float32",
-                                          blocksize=512, callback=self.callback)
-            self.stream.start()
-        except Exception as e:
-            self.error = str(e)
-
-    def close(self):
-        if self.stream:
-            self.stream.stop()
-            self.stream.close()
-
-
-class Bridge(QObject):
-    loaded = pyqtSignal(int, object, object, float, str)
-    failed = pyqtSignal(str)
-    status = pyqtSignal(str)
-
-
-def clock_text(seconds):
-    seconds = max(0, int(seconds))
-    return f"{seconds//60:02}:{seconds%60:02}"
-
-
-class Platter(QWidget):
-    scratched = pyqtSignal(float, bool)
-    def __init__(self, color):
         super().__init__()
-        self.color = QColor(color)
-        self.angle = 0
-        self.peaks = np.zeros(400)
-        self.progress = 0
-        self.drag = None
-        self.setMinimumSize(180, 180)
-
-    def sizeHint(self):
-        from PyQt6.QtCore import QSize
-        return QSize(240, 240)
-
-    def mousePressEvent(self, e):
-        if e.button() == Qt.MouseButton.LeftButton:
-            self.drag = self.pointer_angle(e.position())
-            self.scratched.emit(0, True)
-
-    def pointer_angle(self, p):
-        return math.atan2(p.y()-self.height()/2, p.x()-self.width()/2)
-
-    def mouseMoveEvent(self, e):
-        if self.drag is not None:
-            angle = self.pointer_angle(e.position())
-            delta = (angle-self.drag+math.pi) % (2*math.pi)-math.pi
-            self.drag = angle
-            self.angle += math.degrees(delta)
-            self.scratched.emit(delta, True)
-            self.update()
-
-    def mouseReleaseEvent(self, e):
-        if self.drag is not None:
-            self.drag = None
-            self.scratched.emit(0, False)
-
-    def paintEvent(self, e):
-        p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        p.translate(self.width()/2, self.height()/2)
-        r = min(self.width(), self.height())/2 - 9
-        p.setPen(QPen(self.color, 2))
-        p.setBrush(QColor("#0a111c"))
-        p.drawEllipse(QPointF(0, 0), r, r)
-        p.save()
-        p.rotate(self.angle)
-        for i in range(13):
-            rr = r*(0.36+i*0.047)
-            p.setPen(QPen(QColor("#263446" if i%2 else "#304155"), 1))
-            p.drawEllipse(QPointF(0, 0), rr, rr)
-        for i in range(56):
-            p.rotate(360/56)
-            p.setPen(QPen(QColor("#233447"), 1))
-            p.drawLine(QPointF(0, -r*.91), QPointF(0, -r*.96))
-        p.setPen(QPen(self.color, 4))
-        p.drawLine(QPointF(0, -r*.72), QPointF(0, -r*.87))
-        p.restore()
-        p.setPen(QPen(self.color, 2))
-        p.setBrush(QColor("#192b3b"))
-        p.drawEllipse(QPointF(0, 0), r*.29, r*.29)
-        p.setPen(QPen(QColor("#9db2c9"), 1))
-        p.drawEllipse(QPointF(0, 0), 4, 4)
-        p.setPen(QPen(self.color, 3))
-        p.drawArc(QRectF(-r-5, -r-5, 2*r+10, 2*r+10), 90*16, -int(self.progress*360*16))
-
-
-class Waveform(QWidget):
-    seek = pyqtSignal(float)
-    def __init__(self, color):
-        super().__init__()
-        self.color = QColor(color)
-        self.peaks = np.zeros(400)
-        self.progress = 0
-        self.setMinimumHeight(52)
-        self.setMaximumHeight(70)
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
-
-    def mousePressEvent(self, e):
-        self.seek.emit(max(0, min(1, e.position().x()/max(1, self.width()))))
-
-    def mouseMoveEvent(self, e):
-        if e.buttons() & Qt.MouseButton.LeftButton:
-            self.mousePressEvent(e)
-
-    def paintEvent(self, e):
-        p = QPainter(self)
-        p.fillRect(self.rect(), QColor("#0b1420"))
-        w, h = self.width(), self.height()
-        step = w / len(self.peaks)
-        for i, v in enumerate(self.peaks):
-            c = self.color if i/len(self.peaks) <= self.progress else QColor("#496077")
-            p.setPen(QPen(c, max(1, step*.8)))
-            length = max(1, min(1, float(v)*2.1)*h*.43)
-            p.drawLine(QPointF(i*step, h/2-length), QPointF(i*step, h/2+length))
-        p.setPen(QPen(QColor("white"), 2))
-        p.drawLine(QPointF(self.progress*w, 0), QPointF(self.progress*w, h))
-
-
-class Knob(QDial):
-    def __init__(self, lo, hi, value, color):
-        super().__init__()
-        self.color = QColor(color)
-        self.setRange(lo, hi)
-        self.setValue(value)
-        self.setNotchesVisible(False)
-        self.setFixedSize(52, 52)
-
-    def paintEvent(self, e):
-        p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        p.translate(26, 26)
-        f = (self.value()-self.minimum()) / max(1, self.maximum()-self.minimum())
-        rect = QRectF(-21, -21, 42, 42)
-        p.setPen(QPen(QColor("#34455b"), 3))
-        p.drawArc(rect, 225*16, -270*16)
-        p.setPen(QPen(self.color, 3))
-        p.drawArc(rect, 225*16, -int(270*f*16))
-        p.setBrush(QColor("#202e40"))
-        p.setPen(QPen(QColor("#42536a"), 1))
-        p.drawEllipse(QPointF(0, 0), 16, 16)
-        p.rotate(-135 + 270*f)
-        p.setPen(QPen(self.color, 3))
-        p.drawLine(QPointF(0, -7), QPointF(0, -14))
-
-
-def button(text, fn):
-    b = QPushButton(text)
-    b.clicked.connect(fn)
-    return b
-
-
-class DeckPanel(QFrame):
-    def __init__(self, window, index, color):
-        super().__init__()
-        self.window, self.index, self.color = window, index, color
-        self.setObjectName("deck")
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(16, 14, 16, 14)
-        layout.setSpacing(8)
-        head = QHBoxLayout()
-        label = QLabel("DECK " + "AB"[index])
-        label.setStyleSheet(f"color:{color};font-size:19px;font-weight:800;")
-        head.addWidget(label)
-        head.addStretch()
-        head.addWidget(button("Открыть файл", lambda: window.open_file(index)))
-        layout.addLayout(head)
-        self.title = QLabel("Нет трека")
-        self.title.setStyleSheet("font-size:15px;font-weight:600;")
-        self.title.setWordWrap(True)
-        layout.addWidget(self.title)
-        self.wave = Waveform(color)
-        self.wave.seek.connect(lambda f: window.seek(index, f))
-        layout.addWidget(self.wave)
-        center = QHBoxLayout()
-        self.platter = Platter(color)
-        self.platter.scratched.connect(lambda d, held: window.scratch(index, d, held))
-        center.addWidget(self.platter, 1)
-        controls = QVBoxLayout()
-        self.time = QLabel("00:00 / 00:00")
-        self.time.setStyleSheet("font-size:14px;font-weight:600;")
-        controls.addWidget(self.time)
-        self.bpm = QLabel("BPM —")
-        controls.addWidget(self.bpm)
-        controls.addWidget(button("TAP BPM", lambda: window.tap(index)))
-        controls.addWidget(button("SYNC", lambda: window.sync(index)))
-        self.loop = button("LOOP 4", lambda: window.toggle_loop(index))
-        controls.addWidget(self.loop)
-        center.addLayout(controls)
-        layout.addLayout(center)
-        transport = QHBoxLayout()
-        self.play = button("▶  PLAY", lambda: window.play(index))
-        self.play.setObjectName("play")
-        transport.addWidget(self.play)
-        transport.addWidget(button("■", lambda: window.stop(index)))
-        self.cue_buttons = []
-        for n in range(4):
-            b = button(f"C{n+1}", lambda checked=False, k=n: window.cue(index, k))
-            b.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-            b.customContextMenuRequested.connect(lambda _, k=n: window.clear_cue(index, k))
-            self.cue_buttons.append(b)
-            transport.addWidget(b)
-        layout.addLayout(transport)
-        knobs = QHBoxLayout()
-        self.knobs = []
-        for name, lo, hi, value in (("VOL", 0, 100, 80), ("PITCH", -16, 16, 0),
-                                     ("LOW", -24, 12, 0), ("MID", -24, 12, 0),
-                                     ("HIGH", -24, 12, 0)):
-            box = QVBoxLayout()
-            box.setSpacing(1)
-            box.setAlignment(Qt.AlignmentFlag.AlignHCenter)
-            knob = Knob(lo, hi, value, color)
-            val = QLabel(str(value))
-            val.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            title = QLabel(name)
-            title.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            box.addWidget(title)
-            box.addWidget(knob)
-            box.addWidget(val)
-            knobs.addLayout(box)
-            self.knobs.append(knob)
-            knob.valueChanged.connect(lambda v, n=name, l=val: window.knob(index, n, v, l))
-        layout.addLayout(knobs)
+        layout.setContentsMargins(25, 16, 25, 16)
+        layout.addStretch()
+        layout.addWidget(QLabel("АВТОМАТИЧЕСКОЕ СВЕДЕНИЕ"))
+        self.current = QLabel("Выберите порядок треков в очереди")
+        self.current.setStyleSheet("font-size:22px;font-weight:600;color:#e5e8eb;")
+        layout.addWidget(self.current)
+        self.next = QLabel("Перетащите песни из библиотеки в очередь.")
+        layout.addWidget(self.next)
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 1000)
+        self.progress.setTextVisible(False)
+        layout.addWidget(self.progress)
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Длительность перехода"))
+        self.duration = QComboBox()
+        for sec in (5, 10, 15, 20, 30):
+            self.duration.addItem(f"{sec} сек", sec)
+        self.duration.setCurrentIndex(2)
+        row.addWidget(self.duration)
+        row.addWidget(button("▶ Запустить очередь", self.start.emit))
+        row.addWidget(button("■ Стоп", self.stop.emit))
+        row.addStretch()
+        layout.addLayout(row)
+        layout.addStretch()
 
 
 class Window(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("DJ PROSTITUTKI • Studio")
-        self.resize(1120, 820)
-        self.setMinimumSize(900, 690)
+        self.resize(1380, 850)
+        self.setMinimumSize(1060, 720)
         self.engine = Engine()
-        self.bridge = Bridge()
-        self.bridge.loaded.connect(self.loaded)
-        self.bridge.failed.connect(self.failed)
-        self.bridge.status.connect(self.status)
-        self.pending = set()
-        self.taps = [[], []]
-        self.fade = None
+        self.workers = Workers()
+        self.workers.done.connect(self.loaded)
+        self.manual_tokens = [0, 0]
+        self.main_cues = [0.0, 0.0]
+        self.fx_saved = [None, None]
+        self.session = 0
+        self.auto_running = False
+        self.auto_paths = []
+        self.auto_index = -1
+        self.auto_deck = 0
+        self.auto_ready = None
+        self.auto_loading = False
+        self.auto_fading = False
         self.last = time.monotonic()
+        self.mode = 0
+        self.anim = None
+
         root = QWidget()
         self.setCentralWidget(root)
         layout = QVBoxLayout(root)
-        layout.setContentsMargins(18, 14, 18, 12)
-        layout.setSpacing(10)
-        header = QHBoxLayout()
+        layout.setContentsMargins(8, 6, 8, 5)
+        layout.setSpacing(6)
+        bar = QHBoxLayout()
         brand = QLabel("DJ PROSTITUTKI")
-        brand.setStyleSheet("font-size:26px;font-weight:900;color:#24e0da;letter-spacing:2px;")
-        header.addWidget(brand)
-        header.addStretch()
-        header.addWidget(QLabel("NATIVE MIXING STUDIO"))
-        layout.addLayout(header)
-        search = QHBoxLayout()
-        self.query = QLineEdit()
-        self.query.setPlaceholderText("Название песни или исполнитель")
-        self.query.returnPressed.connect(self.search)
-        search.addWidget(self.query, 1)
-        self.destination = QComboBox()
-        self.destination.addItems(["Свободная дека", "Deck A", "Deck B"])
-        search.addWidget(self.destination)
-        search.addWidget(button("Поиск и запуск", self.search))
-        layout.addLayout(search)
-        decks = QHBoxLayout()
-        self.panels = [DeckPanel(self, i, c) for i, c in enumerate([CYAN, PINK])]
-        for panel in self.panels:
-            decks.addWidget(panel, 1)
-        layout.addLayout(decks, 1)
-        mixer = QFrame()
-        mixer.setObjectName("deck")
-        mix = QVBoxLayout(mixer)
-        row = QHBoxLayout()
-        row.addWidget(QLabel("A"))
-        self.cross = QSlider(Qt.Orientation.Horizontal)
-        self.cross.setRange(0, 1000)
-        self.cross.setValue(500)
-        self.cross.valueChanged.connect(self.cross_changed)
-        row.addWidget(self.cross, 1)
-        row.addWidget(QLabel("B"))
-        row.addWidget(QLabel("MASTER"))
+        brand.setStyleSheet("background:#dd3944;color:white;font-size:16px;font-weight:900;padding:5px 9px;")
+        bar.addWidget(brand)
+        self.mode_group = QButtonGroup(self)
+        for i, text in enumerate(("DJ режим", "Автомикс")):
+            b = button(text, lambda checked=False, k=i: self.switch(k))
+            b.setCheckable(True)
+            self.mode_group.addButton(b)
+            bar.addWidget(b)
+            if i == 0:
+                b.setChecked(True)
+        bar.addStretch()
+        self.online_query = QLineEdit()
+        self.online_query.setPlaceholderText("Поиск музыки онлайн")
+        self.online_query.setMaximumWidth(250)
+        self.online_query.returnPressed.connect(self.online)
+        bar.addWidget(self.online_query)
+        self.online_deck = QComboBox()
+        self.online_deck.addItems(["Deck A", "Deck B"])
+        bar.addWidget(self.online_deck)
+        bar.addWidget(button("Найти и загрузить", self.online))
+        bar.addWidget(QLabel("MASTER"))
         master = QSlider(Qt.Orientation.Horizontal)
         master.setRange(0, 100)
         master.setValue(75)
-        master.setMaximumWidth(130)
-        master.valueChanged.connect(self.master_changed)
-        row.addWidget(master)
-        mix.addLayout(row)
-        actions = QHBoxLayout()
-        actions.addWidget(QLabel("Переход"))
-        self.preset = QComboBox()
-        self.preset.addItems(["Мягкий · 8 сек", "Быстрый · 3 сек", "Длинный · 16 сек"])
-        actions.addWidget(self.preset)
-        actions.addWidget(button("A → B", lambda: self.start_fade(1)))
-        actions.addWidget(button("B → A", lambda: self.start_fade(0)))
-        actions.addStretch()
-        actions.addWidget(QLabel("Кроссфейдер"))
-        mix.addLayout(actions)
-        layout.addWidget(mixer)
-        self.info = QLabel("Готово · Правый клик по C1–C4 удаляет метку")
+        master.setFixedWidth(100)
+        master.valueChanged.connect(self.master)
+        bar.addWidget(master)
+        layout.addLayout(bar)
+
+        split = QSplitter(Qt.Orientation.Vertical)
+        top = QWidget()
+        tl = QVBoxLayout(top)
+        tl.setContentsMargins(0, 0, 0, 0)
+        tl.setSpacing(5)
+        self.stack = QStackedWidget()
+        dj = QWidget()
+        dl = QVBoxLayout(dj)
+        dl.setContentsMargins(0, 0, 0, 0)
+        dl.setSpacing(5)
+        self.overview = Overview()
+        self.overview.seek.connect(self.seek)
+        dl.addWidget(self.overview)
+        row = QHBoxLayout()
+        row.setSpacing(5)
+        self.decks = [DeckView(self, i, c) for i, c in enumerate((A_COLOR, B_COLOR))]
+        self.mixer = Mixer(self)
+        row.addWidget(self.decks[0], 1)
+        row.addWidget(self.mixer)
+        row.addWidget(self.decks[1], 1)
+        dl.addLayout(row, 1)
+        for d in self.decks:
+            d.dropped.connect(self.load_manual)
+        self.stack.addWidget(dj)
+        self.auto_page = AutoPage()
+        self.auto_page.start.connect(self.start_auto)
+        self.auto_page.stop.connect(self.stop_auto)
+        self.stack.addWidget(self.auto_page)
+        self.stack.setMinimumHeight(345)
+        tl.addWidget(self.stack, 1)
+        split.addWidget(top)
+        self.library = Library()
+        self.library.load.connect(self.load_manual)
+        split.addWidget(self.library)
+        split.setSizes([435, 330])
+        split.setStretchFactor(0, 0)
+        split.setStretchFactor(1, 1)
+        layout.addWidget(split, 1)
+        self.info = QLabel("Готово · Выберите папку с музыкой")
         layout.addWidget(self.info)
         self.setStyleSheet(STYLE)
         self.engine.start()
@@ -465,92 +191,194 @@ class Window(QMainWindow):
         self.timer.timeout.connect(self.tick)
         self.timer.start(33)
 
-    def status(self, s):
-        self.info.setText(s)
+    def status(self, text):
+        self.info.setText(text)
 
-    def failed(self, s):
-        self.pending.clear()
-        self.status("Ошибка: " + s)
-        QMessageBox.warning(self, "DJ PROSTITUTKI", s)
-
-    def open_file(self, i):
-        path, _ = QFileDialog.getOpenFileName(self, "Открыть аудио", "",
-            "Аудио (*.mp3 *.wav *.flac *.ogg *.m4a *.aac *.aiff *.opus);;Все файлы (*)")
-        if path:
-            self.job(i, path, False)
-
-    def search(self):
-        q = self.query.text().strip()
-        if not q:
+    def switch(self, mode):
+        if mode == self.mode:
             return
-        choice = self.destination.currentIndex()
-        with self.engine.lock:
-            free = [i for i, d in enumerate(self.engine.decks) if not len(d.data) and i not in self.pending]
-        if choice == 0 and not free:
-            self.status("Обе деки заняты. Выберите деку для замены.")
-            return
-        self.job(free[0] if choice == 0 else choice-1, q, True)
+        if self.auto_running:
+            self.stop_auto()
+        if self.anim:
+            self.anim.stop()
+            self.stack.currentWidget().setGraphicsEffect(None)
+            self.anim.deleteLater()
+            self.anim = None
+        self.mode = mode
+        self.stack.setCurrentIndex(mode)
+        page = self.stack.currentWidget()
+        effect = QGraphicsOpacityEffect(page)
+        page.setGraphicsEffect(effect)
+        self.anim = QPropertyAnimation(effect, b"opacity", self)
+        self.anim.setDuration(240)
+        self.anim.setStartValue(.15)
+        self.anim.setEndValue(1.0)
+        self.anim.setEasingCurve(QEasingCurve.Type.InOutCubic)
+        self.anim.finished.connect(lambda: page.setGraphicsEffect(None))
+        self.anim.start()
 
-    def job(self, i, source, online):
-        if i in self.pending:
-            self.status("Эта дека уже загружается.")
+    def load_manual(self, path, i):
+        if self.auto_running:
+            self.stop_auto()
+        if self.mode != 0:
+            self.mode_group.buttons()[0].setChecked(True)
+            self.switch(0)
+        if Path(path).suffix.lower() not in EXTENSIONS:
+            self.status("Неподдерживаемый формат.")
             return
-        self.pending.add(i)
+        self.manual_tokens[i] += 1
         self.status(f"Deck {'AB'[i]} · загрузка…")
-        def worker():
-            try:
-                if online:
-                    import yt_dlp
-                    with tempfile.TemporaryDirectory(prefix="dj_pro_") as folder:
-                        opts = {"format": "bestaudio/best", "noplaylist": True,
-                                "outtmpl": str(Path(folder) / "track.%(ext)s"),
-                                "quiet": True, "no_warnings": True, "socket_timeout": 20,
-                                "max_filesize": 200_000_000,
-                                "match_filter": yt_dlp.utils.match_filter_func(f"!is_live & duration <= {MAX_SECONDS}")}
-                        deno = executable("deno")
-                        if deno:
-                            opts["js_runtimes"] = {"deno": {"path": deno}}
-                        with yt_dlp.YoutubeDL(opts) as ydl:
-                            meta = ydl.extract_info("ytsearch1:" + source, download=True)
-                            entries = meta.get("entries", [])
-                            item = next((x for x in entries if x), None)
-                            if not item:
-                                raise ValueError("Ничего не найдено или трек недоступен.")
-                            path = ydl.prepare_filename(item)
-                            title = item.get("title") or source
-                        data = decode(path)
-                        # Save the downloaded audio as WAV in the temporary directory.
-                        with wave.open(str(Path(folder) / "audio.wav"), "wb") as w:
-                            w.setnchannels(2)
-                            w.setsampwidth(2)
-                            w.setframerate(RATE)
-                            w.writeframes((data * 32767).astype("<i2").tobytes())
-                else:
-                    data = decode(source)
-                    title = Path(source).stem
-                peaks, bpm = analyze(data)
-                self.bridge.loaded.emit(i, data, peaks, bpm, title)
-            except Exception as e:
-                self.bridge.failed.emit(str(e))
-        threading.Thread(target=worker, daemon=True).start()
+        self.workers.load(f"manual:{i}:{self.manual_tokens[i]}", path)
 
-    def loaded(self, i, data, peaks, bpm, title):
-        self.pending.discard(i)
+    def online(self):
+        query = self.online_query.text().strip()
+        if not query:
+            return
+        if self.auto_running:
+            self.stop_auto()
+        if self.mode:
+            self.mode_group.buttons()[0].setChecked(True)
+            self.switch(0)
+        i = self.online_deck.currentIndex()
+        self.manual_tokens[i] += 1
+        self.status("Поиск и загрузка…")
+        self.workers.load(f"manual:{i}:{self.manual_tokens[i]}", query, True)
+
+    def loaded(self, token, data, peaks, bpm, title, error):
+        parts = token.split(":")
+        if parts[0] == "manual":
+            i, serial = map(int, parts[1:])
+            if serial != self.manual_tokens[i]:
+                return
+            if error:
+                self.status("Ошибка загрузки · " + error)
+                return
+            with self.engine.lock:
+                self.engine.install(i, data, peaks, bpm, title, True)
+                self.engine.decks[i].rate = 1 + self.decks[i].pitch.value()/100
+            self.main_cues[i] = 0
+            self.overview.peaks[i] = peaks
+            self.status(f"Deck {'AB'[i]} · {title}")
+            return
+        _, session, index, deck = parts
+        session, index, deck = int(session), int(index), int(deck)
+        if session != self.session or not self.auto_running:
+            return
+        self.auto_loading = False
+        if error:
+            self.status("Пропущен трек · " + error)
+            self.request_auto(index+1, deck)
+            return
         with self.engine.lock:
-            d = self.engine.decks[i]
-            d.data, d.peaks, d.bpm, d.title = data, peaks, bpm, title
-            d.pos, d.playing, d.held, d.loop = 0, True, False, False
-            d.cues = [None]*4
-            d.reset_filter()
-        p = self.panels[i]
-        p.title.setText(title)
-        p.wave.peaks = peaks
-        p.platter.peaks = peaks
-        p.bpm.setText(f"BPM ≈ {bpm:.1f}" if bpm else "BPM —")
-        p.loop.setText("LOOP 4")
-        for b in p.cue_buttons:
-            b.setText("C" + str(p.cue_buttons.index(b)+1))
-        self.status(f"Deck {'AB'[i]} · {title}")
+            self.engine.install(deck, data, peaks, bpm, title, self.auto_index < 0)
+            self.engine.decks[deck].rate = 1
+        self.overview.peaks[deck] = peaks
+        if self.auto_index < 0:
+            self.auto_index, self.auto_deck = index, deck
+            self.auto_page.current.setText(title)
+            self.request_auto(index+1, 1-deck)
+        else:
+            self.auto_ready = index
+            self.auto_page.next.setText("Далее · " + title)
+
+    def request_auto(self, index, deck):
+        if index >= len(self.auto_paths):
+            self.auto_loading = False
+            self.auto_ready = None
+            if self.auto_index < 0:
+                self.stop_auto()
+                self.status("Нет доступных треков.")
+            else:
+                self.auto_page.next.setText("Последний трек")
+            return
+        self.auto_loading = True
+        self.workers.load(f"auto:{self.session}:{index}:{deck}", self.auto_paths[index])
+
+    def start_auto(self):
+        paths = self.library.queue.paths()
+        if not paths:
+            self.status("Добавьте треки в очередь.")
+            return
+        if self.engine.error:
+            self.status("Нет аудиоустройства · " + self.engine.error)
+            return
+        self.manual_tokens = [v+1 for v in self.manual_tokens]
+        self.session += 1
+        self.auto_running = True
+        self.auto_paths = paths
+        self.auto_index = -1
+        self.auto_deck = 0
+        self.auto_ready = None
+        self.auto_fading = False
+        self.auto_loading = False
+        self.auto_page.current.setText("Подготовка первого трека…")
+        self.auto_page.next.setText("")
+        with self.engine.lock:
+            self.engine.fade = None
+            self.engine.fade_done = False
+            self.engine.cross = 0
+            for d in self.engine.decks:
+                d.playing = False
+                d.held = False
+                d.rate = 1
+                d.volume = .8
+                d.eq = [0.0, 0.0, 0.0]
+        for i in range(2):
+            self.decks[i].pitch.setValue(0)
+            self.mixer.volumes[i].setValue(80)
+            for knob in self.mixer.eq_knobs[i]:
+                knob.setValue(0)
+            self.fx_saved[i] = None
+        self.request_auto(0, 0)
+        self.status("Автомикс запущен.")
+
+    def stop_auto(self):
+        self.session += 1
+        self.auto_running = False
+        self.auto_fading = False
+        self.auto_loading = False
+        self.auto_ready = None
+        with self.engine.lock:
+            self.engine.fade = None
+            self.engine.fade_done = False
+            for d in self.engine.decks:
+                d.playing = False
+        self.auto_page.next.setText("Автомикс остановлен.")
+        self.status("Автомикс остановлен.")
+
+    def auto_tick(self):
+        if not self.auto_running or self.auto_index < 0:
+            return
+        with self.engine.lock:
+            done = self.engine.fade_done
+            if done:
+                self.engine.fade_done = False
+        if self.auto_fading and done:
+            self.auto_index = self.auto_ready
+            self.auto_deck = 1-self.auto_deck
+            self.auto_ready = None
+            self.auto_fading = False
+            self.request_auto(self.auto_index+1, 1-self.auto_deck)
+        with self.engine.lock:
+            d = self.engine.decks[self.auto_deck]
+            remaining = max(0, (len(d.data)-d.pos)/RATE/d.rate)
+            duration = len(d.data)/RATE
+            playing = d.playing
+            title = d.title
+            other_duration = len(self.engine.decks[1-self.auto_deck].data)/RATE
+        self.auto_page.current.setText(title)
+        self.auto_page.progress.setValue(int(1000*(1-remaining/max(duration, .001))))
+        if self.auto_fading:
+            return
+        if self.auto_ready is not None:
+            fade = max(.01, min(self.auto_page.duration.currentData(), duration*.45, other_duration*.45))
+            if remaining <= fade or not playing:
+                self.engine.transition(1-self.auto_deck, max(.01, min(fade, remaining)))
+                self.auto_fading = True
+        elif not playing and not self.auto_loading:
+            self.auto_running = False
+            self.auto_page.next.setText("Очередь завершена.")
+            self.status("Очередь завершена.")
 
     def play(self, i):
         with self.engine.lock:
@@ -564,17 +392,24 @@ class Window(QMainWindow):
     def stop(self, i):
         with self.engine.lock:
             d = self.engine.decks[i]
-            d.playing = False
-            d.pos = 0
-            d.loop = False
-        self.panels[i].loop.setText("LOOP 4")
+            d.playing, d.loop, d.pos = False, False, 0
 
-    def seek(self, i, f):
+    def main_cue(self, i):
         with self.engine.lock:
             d = self.engine.decks[i]
-            d.pos = f * max(0, len(d.data)-1)
+            if not len(d.data):
+                return
+            if not d.playing:
+                self.main_cues[i] = d.pos
+            d.pos = self.main_cues[i]
+            d.playing = False
             d.loop = False
-        self.panels[i].loop.setText("LOOP 4")
+
+    def seek(self, i, fraction):
+        with self.engine.lock:
+            d = self.engine.decks[i]
+            d.pos = fraction * max(0, len(d.data)-1)
+            d.loop = False
 
     def scratch(self, i, delta, held):
         with self.engine.lock:
@@ -583,79 +418,44 @@ class Window(QMainWindow):
                 return
             d.held = held
             if held and delta:
-                d.pos = np.clip(d.pos + delta / (2*math.pi) * RATE * 1.8, 0, len(d.data)-1)
+                d.pos = max(0, min(len(d.data)-1, d.pos + delta/(2*math.pi)*RATE*1.8))
                 d.scrub = math.copysign(min(3, max(.3, abs(delta)*5)), delta)
                 d.scrub_until = time.monotonic() + .06
-            if not held:
+            elif not held:
                 d.scrub = 0
 
-    def knob(self, i, name, value, label):
-        label.setText(f"{value:+d}" if name != "VOL" else f"{value}%")
+    def pitch(self, i, value):
         with self.engine.lock:
-            d = self.engine.decks[i]
-            if name == "VOL":
-                d.volume = value / 100
-            elif name == "PITCH":
-                d.rate = 1 + value / 100
-            else:
-                d.eq[["LOW", "MID", "HIGH"].index(name)] = value
-        if name == "PITCH":
-            self.update_bpm(i)
+            self.engine.decks[i].rate = 1 + value/100
 
-    def update_bpm(self, i):
+    def volume(self, i, value):
         with self.engine.lock:
-            d = self.engine.decks[i]
-            bpm = d.bpm * d.rate
-        self.panels[i].bpm.setText(f"BPM ≈ {bpm:.1f}" if bpm else "BPM —")
+            self.engine.decks[i].volume = value/100
 
-    def cue(self, i, k):
+    def eq(self, i, band, value):
         with self.engine.lock:
-            d = self.engine.decks[i]
-            if not len(d.data):
+            self.engine.decks[i].eq[band] = value
+
+    def master(self, value):
+        with self.engine.lock:
+            self.engine.master = value/100
+
+    def cross(self, value):
+        with self.engine.lock:
+            self.engine.fade = None
+            self.engine.fade_done = False
+            self.engine.cross = value/1000
+
+    def manual_fade(self, target):
+        with self.engine.lock:
+            if not len(self.engine.decks[target].data):
+                self.status("Загрузите трек на целевую деку.")
                 return
-            if d.cues[k] is None:
-                d.cues[k] = d.pos
-            else:
-                d.pos = d.cues[k]
-                d.playing = True
-                d.loop = False
-        self.panels[i].cue_buttons[k].setText(f"●{k+1}")
-        if not d.loop:
-            self.panels[i].loop.setText("LOOP 4")
-
-    def clear_cue(self, i, k):
-        with self.engine.lock:
-            self.engine.decks[i].cues[k] = None
-        self.panels[i].cue_buttons[k].setText(f"C{k+1}")
-
-    def toggle_loop(self, i):
-        with self.engine.lock:
-            d = self.engine.decks[i]
-            if not len(d.data):
-                return
-            if d.loop:
-                d.loop = False
-            else:
-                length = RATE * 240 / (d.bpm or 120)
-                d.loop_start = d.pos
-                d.loop_end = min(len(d.data)-1, d.pos + length)
-                d.loop = d.loop_end > d.loop_start
-            active = d.loop
-        self.panels[i].loop.setText("LOOP ON" if active else "LOOP 4")
-
-    def tap(self, i):
-        now = time.monotonic()
-        taps = self.taps[i]
-        if taps and now-taps[-1] > 2:
-            taps.clear()
-        taps.append(now)
-        del taps[:-8]
-        if len(taps) >= 2:
-            bpm = 60 / ((taps[-1]-taps[0])/(len(taps)-1))
-            if 40 <= bpm <= 240:
-                with self.engine.lock:
-                    self.engine.decks[i].bpm = bpm
-                self.update_bpm(i)
+            d = self.engine.decks[target]
+            if d.pos >= len(d.data)-1:
+                d.pos = 0
+            d.playing = True
+        self.engine.transition(target, 8)
 
     def sync(self, i):
         with self.engine.lock:
@@ -665,81 +465,92 @@ class Window(QMainWindow):
                 return
             pitch = round((other.bpm*other.rate/d.bpm-1)*100)
         if not -16 <= pitch <= 16:
-            self.status("Разница BPM превышает диапазон Pitch ±16%.")
+            self.status("Разница темпа превышает ±16%.")
             return
-        self.panels[i].knobs[1].setValue(pitch)
-        self.update_bpm(i)
-        self.status("BPM выровнен. Положение долей можно настроить пластинкой.")
+        self.decks[i].pitch.setValue(pitch)
+        self.status("Темп выровнен.")
 
-    def cross_changed(self, value):
-        self.fade = None
+    def pad(self, i, mode, k):
         with self.engine.lock:
-            self.engine.cross = value / 1000
-
-    def master_changed(self, value):
-        with self.engine.lock:
-            self.engine.master = value / 100
-
-    def start_fade(self, target):
-        with self.engine.lock:
-            d = self.engine.decks[target]
+            d = self.engine.decks[i]
             if not len(d.data):
-                self.status("Сначала загрузите трек на целевую деку.")
                 return
-            if d.pos >= len(d.data)-1:
-                d.pos = 0
-            d.playing = True
-        self.fade = (time.monotonic(), self.cross.value(), target*1000,
-                     [8, 3, 16][self.preset.currentIndex()])
+            beat = RATE*60/(d.bpm or 120)
+            if mode == 0:
+                if d.cues[k] is None:
+                    d.cues[k] = d.pos
+                else:
+                    d.pos, d.playing, d.loop = d.cues[k], True, False
+            elif mode == 1:
+                d.pos = max(0, min(len(d.data)-1, d.pos + (-8, -4, 4, 8)[k]*beat))
+                d.loop = False
+            elif mode == 2:
+                if d.loop:
+                    d.loop = False
+                else:
+                    d.loop_start = d.pos
+                    d.loop_end = min(len(d.data)-1, d.pos + (1, 2, 4, 8)[k]*beat)
+                    d.loop = d.loop_end > d.loop_start
+            else:
+                if self.fx_saved[i] is None:
+                    self.fx_saved[i] = list(d.eq)
+                values = list(self.fx_saved[i]) if k == 3 else (
+                    [-24, d.eq[1], d.eq[2]] if k == 0 else
+                    [d.eq[0], d.eq[1], -24] if k == 1 else [12, d.eq[1], d.eq[2]])
+                d.eq = values
+                if k == 3:
+                    self.fx_saved[i] = None
+                for knob, value in zip(self.mixer.eq_knobs[i], reversed(values)):
+                    knob.setValue(round(value))
 
     def tick(self):
         now = time.monotonic()
         dt = min(.1, now-self.last)
         self.last = now
-        if self.fade:
-            start, a, b, duration = self.fade
-            f = min(1, (now-start)/duration)
-            smooth = f*f*(3-2*f)
-            self.cross.blockSignals(True)
-            self.cross.setValue(round(a+(b-a)*smooth))
-            self.cross.blockSignals(False)
-            with self.engine.lock:
-                self.engine.cross = self.cross.value()/1000
-            if f >= 1:
-                self.fade = None
+        if self.auto_running:
+            self.auto_tick()
         with self.engine.lock:
-            states = [(d.pos, len(d.data), d.playing, d.held, d.rate) for d in self.engine.decks]
-        for p, (pos, length, playing, held, rate) in zip(self.panels, states):
-            progress = max(0, min(1, pos/max(1, length-1)))
-            p.wave.progress = p.platter.progress = progress
-            if playing and not held:
-                p.platter.angle = (p.platter.angle + dt*180*rate) % 360
-            p.time.setText(f"{clock_text(pos/RATE)} / {clock_text(length/RATE)}")
-            p.play.setText("Ⅱ  PAUSE" if playing else "▶  PLAY")
-            p.wave.update()
-            p.platter.update()
+            for i, d in enumerate(self.engine.decks):
+                self.overview.progress[i] = max(0, min(1, d.pos/max(1, len(d.data)-1)))
+                if self.mode == 0:
+                    self.decks[i].update_state(d, dt)
+            cross = round(self.engine.cross*1000)
+        if self.mixer.cross.value() != cross:
+            self.mixer.cross.blockSignals(True)
+            self.mixer.cross.setValue(cross)
+            self.mixer.cross.blockSignals(False)
+        if self.mode == 0:
+            self.overview.update()
 
     def closeEvent(self, e):
         self.timer.stop()
+        self.session += 1
+        self.library.save()
         self.engine.close()
         e.accept()
 
 
 STYLE = """
-QWidget { background: #0b101b; color: #e5edf7; font-family: "Segoe UI"; font-size: 13px; }
-QFrame#deck { background: #151e2d; border: 1px solid #29394e; border-radius: 14px; }
-QFrame#deck QLabel, QFrame#deck QWidget { background: transparent; }
-QPushButton, QComboBox, QLineEdit { background: #202e40; border: 1px solid #35475e;
- border-radius: 7px; padding: 7px 10px; selection-background-color: #168d91; }
-QPushButton:hover, QComboBox:hover { background: #304158; border-color: #24e0da; }
-QPushButton:pressed { background: #166c72; }
-QPushButton#play { background: #137b80; border-color: #24e0da; font-weight: 700; }
-QSlider::groove:horizontal { height: 6px; background: #304158; border-radius: 3px; }
-QSlider::sub-page:horizontal { background: #24bcb9; border-radius: 3px; }
-QSlider::handle:horizontal { width: 18px; margin: -7px 0; background: #a4fffa; border-radius: 8px; }
-QComboBox::drop-down { border: none; width: 22px; }
-QComboBox QAbstractItemView { background: #202e40; selection-background-color: #137b80; }
-QMessageBox { background: #151e2d; }
+QWidget { background:#303236; color:#d5d8da; font-family:"Segoe UI"; font-size:12px; }
+QFrame#deck { background:#292b2e; border:1px solid #44474b; }
+QFrame#mixer { background:#25272a; border:1px solid #44474b; }
+QFrame#deck QWidget, QFrame#mixer QWidget { background:transparent; }
+QPushButton, QComboBox, QLineEdit { background:#232528; border:1px solid #494c50;
+ border-radius:4px; padding:5px 8px; selection-background-color:#267c89; }
+QPushButton:hover, QComboBox:hover { background:#373b40; border-color:#70777d; }
+QPushButton:checked { background:#246777; border-color:#32bed0; color:white; }
+QPushButton:pressed { background:#215b65; }
+QTreeView, QTableView, QListWidget { background:#17191b; alternate-background-color:#202225;
+ border:1px solid #414449; selection-background-color:#305361; }
+QHeaderView::section { background:#292c30; color:#aeb5ba; padding:5px; border:1px solid #3b3e42; }
+QSlider::groove:horizontal { height:5px; background:#151719; border:1px solid #494d51; }
+QSlider::sub-page:horizontal { background:#278d9a; }
+QSlider::handle:horizontal { width:13px; margin:-6px 0; background:#62686d; border:1px solid #888e93; border-radius:2px; }
+QSlider::groove:vertical { width:5px; background:#16181a; border:1px solid #494d51; }
+QSlider::handle:vertical { height:13px; margin:0 -6px; background:#686e73; border:1px solid #888e93; border-radius:2px; }
+QSplitter::handle { background:#45484c; }
+QProgressBar { background:#17191b; border:1px solid #494c50; border-radius:3px; min-height:9px; }
+QProgressBar::chunk { background:#27c6d9; }
 """
 
 
@@ -747,7 +558,7 @@ def main():
     app = QApplication(sys.argv)
     app.setApplicationName("DJ PROSTITUTKI")
     root = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
-    app.setWindowIcon(QIcon(str(root / "app.ico")))
+    app.setWindowIcon(QIcon(str(root/"app.ico")))
     app.setFont(QFont("Segoe UI", 10))
     window = Window()
     window.show()
