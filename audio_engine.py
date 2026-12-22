@@ -13,6 +13,7 @@ import numpy as np
 import sounddevice as sd
 from scipy import signal
 from audio_fx import DeckFX, MixRecorder
+from vinyl_audio import VinylMotion, scratch_voice
 
 
 RATE = 44100
@@ -83,6 +84,7 @@ class Deck:
         self.held = False
         self.scrub = 0.0
         self.scrub_until = 0.0
+        self.vinyl = VinylMotion()
         self.loop = False
         self.loop_start = self.loop_end = 0.0
         self.cues = [None] * 4
@@ -120,7 +122,9 @@ class Deck:
     def render(self, frames, target):
         out = np.zeros((frames, 2), dtype=np.float32)
         rate = (self.scrub if time.monotonic() < self.scrub_until else 0) if self.held else (self.rate if self.playing else 0)
-        if self.roll and len(self.data):
+        if self.vinyl.active and len(self.data):
+            out[:] = self.vinyl.render(self, frames)
+        elif self.roll and len(self.data):
             roll = self.roll
             offsets = (roll["elapsed"] + np.arange(frames)*self.rate) % roll["length"]
             positions = np.minimum(roll["start"]+offsets, len(self.data)-1)
@@ -128,33 +132,6 @@ class Deck:
             out[:] = self.read(ix, (positions-ix)[:, None])
             roll["elapsed"] += frames*self.rate
             self.pos = min(len(self.data)-1, roll["origin"]+roll["elapsed"])
-        elif self.effect and len(self.data):
-            effect = self.effect
-            t = (effect["elapsed"] + np.arange(frames)) / RATE
-            origin = effect["origin"]
-            kind = effect["kind"]
-            if kind == "spin":
-                positions = origin - RATE*(2*np.minimum(t, 1.4) - np.minimum(t, 1.4)**2/1.4)
-            else:
-                frequency, depth = {"baby": (2.5, .09), "flare": (3.0, .13),
-                                    "jet": (1.3, .22)}[kind]
-                positions = origin + RATE*depth*np.sin(2*np.pi*frequency*t)
-                if kind == "jet":
-                    positions += RATE*.025*np.sin(2*np.pi*5*t)
-            valid = (positions >= 0) & (positions < len(self.data)-1)
-            pos = np.clip(positions, 0, len(self.data)-1)
-            ix = pos.astype(np.int64)
-            frac = (pos-ix)[:, None]
-            out[:] = self.read(ix, frac)
-            out[~valid] = 0
-            if kind == "flare":
-                phase = (t*3) % 1
-                gate = np.clip((phase-.22)*30, 0, 1)
-                out *= gate[:, None]
-            self.pos = float(pos[-1])
-            effect["elapsed"] += frames
-            if kind == "spin" and effect["elapsed"] >= int(1.4*RATE):
-                self.effect = None
         elif rate and len(self.data):
             positions = self.pos + np.arange(frames) * rate
             if self.loop and not self.held and self.loop_end > self.loop_start:
@@ -172,6 +149,8 @@ class Deck:
             elif self.pos >= len(self.data)-1 or self.pos < 0:
                 self.pos = min(max(self.pos, 0), len(self.data)-1)
                 self.playing = False
+        if self.effect:
+            out += scratch_voice(self, frames)
         for slot, sample in enumerate(self.samples):
             pos = self.sample_pos[slot]
             if sample is None or pos is None:
@@ -297,6 +276,7 @@ class Engine:
         d.cues = [None]*4
         d.grid_origin = 0
         d.effect = None
+        d.vinyl = VinylMotion()
         d.stems = None
         d.stem_gains = [1.0, 1.0, 1.0]
         d.roll = d.slice_state = None

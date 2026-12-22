@@ -1,8 +1,59 @@
 import math
 import numpy as np
 from PyQt6.QtCore import Qt, pyqtSignal, QRectF, QPointF
-from PyQt6.QtGui import QColor, QPainter, QPen
+from PyQt6.QtGui import QColor, QPainter, QPen, QLinearGradient, QFont
 from PyQt6.QtWidgets import QWidget, QDial, QPushButton
+
+
+class PerformancePad(QPushButton):
+    """A compact, backlit performance pad with a numbered status LED."""
+    def __init__(self, number):
+        super().__init__()
+        self.number = number
+        self.tint = QColor("#8eaeec")
+        self.latched = False
+        self.setMinimumSize(62, 49)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def set_tint(self, color):
+        self.tint = QColor(color)
+        self.update()
+
+    def set_latched(self, value):
+        if self.latched != value:
+            self.latched = value
+            self.update()
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        r = QRectF(self.rect()).adjusted(1, 1, -1, -1)
+        active = self.isDown() or self.latched
+        tint = self.tint
+        def blend(base, amount):
+            return QColor(*(round(base + (c-base)*amount) for c in
+                            (tint.red(), tint.green(), tint.blue())))
+        gradient = QLinearGradient(0, r.top(), 0, r.bottom())
+        strength = .52 if active else .25 if self.underMouse() else .12
+        gradient.setColorAt(0, blend(48, strength))
+        gradient.setColorAt(1, blend(23, strength*.65))
+        p.setBrush(gradient)
+        p.setPen(QPen(blend(76, .65 if active else .32), 1.4))
+        p.drawRoundedRect(r, 8, 8)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(tint if active else blend(68, .65))
+        p.drawEllipse(QPointF(10, 9), 2.7, 2.7)
+        font = QFont("Segoe UI", 8)
+        p.setFont(font)
+        p.setPen(QColor("#b2b5bc"))
+        p.drawText(r.adjusted(0, 3, -6, 0), Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignRight,
+                   f"{self.number+1:02}")
+        font.setPointSize(10)
+        font.setWeight(QFont.Weight.DemiBold)
+        p.setFont(font)
+        p.setPen(QColor("#f1f2f4"))
+        label = self.fontMetrics().elidedText(self.text(), Qt.TextElideMode.ElideRight, max(10, self.width()-10))
+        p.drawText(r.adjusted(3, 10, -3, -2), Qt.AlignmentFlag.AlignCenter, label)
 
 def clock_text(seconds):
     seconds = max(0, int(seconds))

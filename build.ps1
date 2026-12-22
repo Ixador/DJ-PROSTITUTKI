@@ -18,6 +18,6 @@ if (-not (Test-Path $deno)) { throw "Deno не найден рядом с Python
 New-Item -ItemType Directory -Force ".build-tools" | Out-Null
 Copy-Item -LiteralPath $ffmpeg -Destination ".build-tools\ffmpeg.exe" -Force
 Copy-Item -LiteralPath $deno -Destination ".build-tools\deno.exe" -Force
-& $Python -m PyInstaller --noconfirm --clean --distpath dist_v6 --onefile --noconsole --name "DJ PROSTITUTKI" --icon app.ico --add-data "app.ico;." --add-binary ".build-tools\ffmpeg.exe;bin" --add-binary ".build-tools\deno.exe;bin" --collect-all yt_dlp --collect-all yt_dlp_ejs --exclude-module imageio_ffmpeg main.py
+& $Python -m PyInstaller --noconfirm --clean --distpath dist_v6_1 --onefile --noconsole --name "DJ PROSTITUTKI" --icon app.ico --add-data "app.ico;." --add-binary ".build-tools\ffmpeg.exe;bin" --add-binary ".build-tools\deno.exe;bin" --collect-all yt_dlp --collect-all yt_dlp_ejs --exclude-module imageio_ffmpeg main.py
 if ($LASTEXITCODE -ne 0) { throw "Ошибка PyInstaller." }
-Write-Host "Готово: $PSScriptRoot\dist_v6\DJ PROSTITUTKI.exe"
+Write-Host "Готово: $PSScriptRoot\dist_v6_1\DJ PROSTITUTKI.exe"

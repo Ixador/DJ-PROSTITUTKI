@@ -24,7 +24,7 @@ def main():
             window.pages.finish()
             window.stack.finish_transition()
             assert window.sidebar.buttons[index].isChecked()
-        for preset in studio.PRESETS:
+        for preset in studio.THEMES:
             window.apply_preset(preset)
             assert window.preset == preset
         window.set_motion(False)

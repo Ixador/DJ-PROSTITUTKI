@@ -1,4 +1,5 @@
 import math
+import json
 import os
 import sys
 import tempfile
@@ -22,6 +23,8 @@ from auto_queue import AutoQueueView
 from studio_tools import StudioTools
 from tutorial import Tutorial
 from glass_ui import GlassBackdrop, Sidebar, FadeStack, AppearancePage, stylesheet, panel, PRESETS
+from dj_appearance import (AppearanceEditor, StudioBackdrop, studio_style, normalize,
+                           theme_config, THEMES, DEFAULT)
 
 
 class Workers(QObject):
@@ -130,17 +133,22 @@ class Window(QMainWindow):
         self.preset = self.settings.value("ui/preset", "graphite")
         if self.preset not in PRESETS:
             self.preset = "graphite"
+        try:
+            appearance_config = json.loads(self.settings.value("ui/appearance", "{}"))
+        except (ValueError, TypeError):
+            appearance_config = {}
+        self.appearance_config = normalize(appearance_config)
         self.quantize = self.settings.value("audio/quantize", True, type=bool)
         self.engine.limiter = self.settings.value("audio/limiter", True, type=bool)
 
-        root = GlassBackdrop(self.preset)
+        root = StudioBackdrop(self.appearance_config)
         self.backdrop = root
         self.setCentralWidget(root)
         outer = QHBoxLayout(root)
         outer.setContentsMargins(12, 12, 12, 12)
         outer.setSpacing(15)
         self.page_titles = ("Пульт диджея", "Автомикс", "Загрузка", "Оформление", "Настройки")
-        self.sidebar = Sidebar("DJ Studio", "PROSTITUTKI · 6.0", (
+        self.sidebar = Sidebar("DJ Studio", "PROSTITUTKI · 6.1", (
             ("◉", "Пульт диджея"), ("≋", "Автомикс"), ("↓", "Загрузка"),
             ("◈", "Оформление"), ("⚙", "Настройки")))
         outer.addWidget(self.sidebar)
@@ -171,15 +179,6 @@ class Window(QMainWindow):
         bar.addWidget(tools_button)
         bar.addWidget(button("Обучение", self.open_tutorial))
         bar.addStretch()
-        self.online_query = QLineEdit()
-        self.online_query.setPlaceholderText("Поиск на YouTube")
-        self.online_query.setMaximumWidth(250)
-        self.online_query.returnPressed.connect(self.online)
-        bar.addWidget(self.online_query)
-        self.online_deck = QComboBox()
-        self.online_deck.addItems(["Дека А", "Дека Б"])
-        bar.addWidget(self.online_deck)
-        bar.addWidget(button("Найти и загрузить", self.online))
         bar.addWidget(QLabel("Общая громкость"))
         master = self.master_slider = QSlider(Qt.Orientation.Horizontal)
         master.setRange(0, 100)
@@ -236,14 +235,14 @@ class Window(QMainWindow):
         self.info.setObjectName("muted")
         workspace_layout.addWidget(self.info)
         self.pages.addWidget(workspace)
-        self.appearance = AppearancePage(self.preset, self.motion_enabled)
-        self.appearance.preset_changed.connect(self.apply_preset)
+        self.appearance = AppearanceEditor(self.appearance_config, self.motion_enabled)
+        self.appearance.changed.connect(self.apply_appearance)
         self.appearance.motion_changed.connect(self.set_motion)
         self.pages.addWidget(self.appearance)
         # Sidebar indices 0–2 share the studio workspace.
         self.settings_page = self.make_settings_page()
         self.pages.addWidget(self.settings_page)
-        self.setStyleSheet(stylesheet(self.preset))
+        self.setStyleSheet(studio_style(self.appearance_config))
         self.engine.start()
         if self.engine.error:
             self.status("Ошибка аудиоустройства: " + self.engine.error)
@@ -266,13 +265,18 @@ class Window(QMainWindow):
         self.tools.open_tab(index)
 
     def apply_preset(self, preset):
-        if preset not in PRESETS:
+        if preset not in THEMES:
             return
-        self.preset = preset
-        self.settings.setValue("ui/preset", preset)
-        self.backdrop.set_preset(preset)
-        self.setStyleSheet(stylesheet(preset))
-        self.appearance.select_preset(preset)
+        self.appearance.config = theme_config(preset, self.appearance_config)
+        self.appearance.refresh()
+        self.apply_appearance(self.appearance.config)
+
+    def apply_appearance(self, config):
+        self.appearance_config = normalize(config)
+        self.preset = self.appearance_config["theme"]
+        self.settings.setValue("ui/appearance", json.dumps(self.appearance_config))
+        self.backdrop.set_config(self.appearance_config)
+        self.setStyleSheet(studio_style(self.appearance_config))
 
     def make_settings_page(self):
         import sounddevice as sd
@@ -400,20 +404,6 @@ class Window(QMainWindow):
         self.status(f"Дека {'АБ'[i]} · загрузка…")
         self.workers.load(f"manual:{i}:{self.manual_tokens[i]}", path)
 
-    def online(self):
-        query = self.online_query.text().strip()
-        if not query:
-            return
-        if self.auto_running:
-            self.stop_auto()
-        if self.mode:
-            self.mode_group.buttons()[0].setChecked(True)
-            self.switch(0)
-        i = self.online_deck.currentIndex()
-        self.manual_tokens[i] += 1
-        self.status("Поиск и загрузка…")
-        self.workers.load(f"manual:{i}:{self.manual_tokens[i]}", query, True)
-
     def loaded(self, token, data, peaks, bpm, title, error):
         parts = token.split(":")
         if parts[0] == "sample":
@@ -437,11 +427,11 @@ class Window(QMainWindow):
                 self.status("Ошибка загрузки · " + error)
                 return
             with self.engine.lock:
-                self.engine.install(i, data, peaks, bpm, title, True)
+                self.engine.install(i, data, peaks, bpm, title, False)
                 self.engine.decks[i].rate = 1 + self.decks[i].pitch.value()/100
             self.main_cues[i] = 0
             self.overview.peaks[i] = peaks
-            self.status(f"Дека {'АБ'[i]} · {title}")
+            self.status(f"Дека {'АБ'[i]} · {title} · готово к запуску")
             return
         _, session, index, deck = parts
         session, index, deck = int(session), int(index), int(deck)
@@ -578,6 +568,8 @@ class Window(QMainWindow):
         with self.engine.lock:
             d = self.engine.decks[i]
             d.playing, d.loop, d.pos = False, False, 0
+            d.vinyl.active = d.vinyl.held = d.held = False
+            d.effect = None
 
     def main_cue(self, i):
         with self.engine.lock:
@@ -589,12 +581,14 @@ class Window(QMainWindow):
             d.pos = self.main_cues[i]
             d.playing = False
             d.loop = False
+            d.vinyl.active = d.vinyl.held = d.held = False
 
     def seek(self, i, fraction):
         with self.engine.lock:
             d = self.engine.decks[i]
             d.pos = fraction * max(0, len(d.data)-1)
             d.loop = False
+            d.vinyl.active = d.vinyl.held = d.held = False
 
     def scratch(self, i, delta, held):
         with self.engine.lock:
@@ -602,14 +596,12 @@ class Window(QMainWindow):
             if not len(d.data):
                 return
             d.held = held
-            if held:
-                d.effect = None
+            if held and not d.vinyl.held:
+                d.vinyl.grab(d.pos, d.playing, d.rate)
             if held and delta:
-                d.pos = max(0, min(len(d.data)-1, d.pos + delta/(2*math.pi)*RATE*1.8))
-                d.scrub = math.copysign(min(3, max(.3, abs(delta)*5)), delta)
-                d.scrub_until = time.monotonic() + .06
+                d.vinyl.move(delta, len(d.data))
             elif not held:
-                d.scrub = 0
+                d.vinyl.release()
 
     def pitch(self, i, value):
         with self.engine.lock:
@@ -707,9 +699,9 @@ class Window(QMainWindow):
                 else:
                     d.grid_origin += (-.25 if k == 2 else .25)*beat
             elif mode == 2:
+                origin = max(d.pos, min(RATE*.35, len(d.data)-1))
                 d.effect = {"kind": ("baby", "flare", "jet", "spin")[k],
-                            "origin": d.pos, "elapsed": 0}
-                d.loop = False
+                            "origin": origin, "elapsed": 0}
             elif mode in (7, 8):
                 beat = RATE*60/(d.bpm or 120)
                 base = d.grid_origin + math.floor((d.pos-d.grid_origin)/beat)*beat
@@ -727,7 +719,9 @@ class Window(QMainWindow):
     def pad_release(self, i, mode, k):
         if mode == 2 and k != 3:
             with self.engine.lock:
-                self.engine.decks[i].effect = None
+                voice = self.engine.decks[i].effect
+                if voice:
+                    voice["release"] = voice["elapsed"]
         if mode in (7, 8):
             with self.engine.lock:
                 self.engine.decks[i].roll = None

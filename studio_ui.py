@@ -5,7 +5,7 @@ from PyQt6.QtCore import Qt, pyqtSignal, QRectF, QPointF
 from PyQt6.QtGui import QColor, QPainter, QPen, QLinearGradient
 from PyQt6.QtWidgets import (QWidget, QFrame, QVBoxLayout, QHBoxLayout, QLabel,
     QPushButton, QSlider, QButtonGroup, QGridLayout, QComboBox)
-from dj_widgets import Platter, Knob, button, clock_text
+from dj_widgets import Platter, Knob, PerformancePad, button, clock_text
 from audio_engine import RATE
 
 A_COLOR = "#dedfe3"
@@ -151,9 +151,8 @@ class DeckView(QFrame):
         grid = QGridLayout()
         self.pads = []
         for n in range(4):
-            b = QPushButton()
+            b = PerformancePad(n)
             b.setObjectName("performancePad")
-            b.setMinimumHeight(42)
             b.pressed.connect(lambda k=n: window.pad_press(index, self.mode, k))
             b.released.connect(lambda k=n: window.pad_release(index, self.mode, k))
             b.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -215,6 +214,9 @@ class DeckView(QFrame):
                   ("Срез −1","Срез 0","Срез +1","Срез +2"))
         for b, label in zip(self.pads, labels[mode]):
             b.setText(label)
+            b.set_tint(("#89b9ec", "#b8a0ee", "#eea777", "#85c7b5", "#89b9ec",
+                        "#85c7b5", "#ed9eaa", "#b8a0ee", "#e7c77f")[mode])
+            b.set_latched(False)
             b.setToolTip("ПКМ — выбрать звуковой файл" if mode == 3 else "")
 
     def extra_mode(self, index):
@@ -246,6 +248,7 @@ class DeckView(QFrame):
         if self.mode == 4:
             for n, b in enumerate(self.pads):
                 b.setText(("● " if d.cues[n] is not None else "") + f"Метка {n+1}")
+                b.set_latched(d.cues[n] is not None)
         elif self.mode == 3:
             for n, b in enumerate(self.pads):
                 b.setText(self.window.sample_names[self.i][n] or f"Сэмпл {n+1}")

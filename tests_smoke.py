@@ -61,6 +61,8 @@ def main():
         window.engine.callback(out, 512, None, False)
         assert window.engine.decks[0].effect is not None
         window.pad_release(0, 2, 0)
+        for _ in range(2):
+            window.engine.callback(out, 512, None, False)
         assert window.engine.decks[0].effect is None
         window.engine.decks[0].samples[0] = window.engine.decks[0].data[:1024].copy()
         window.pad_press(0, 3, 0)
