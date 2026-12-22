@@ -1,0 +1,9 @@
+PyQt6
+numpy
+scipy
+sounddevice
+mutagen
+yt-dlp[default]
+imageio-ffmpeg
+deno
+pyinstaller

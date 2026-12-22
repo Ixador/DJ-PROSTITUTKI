@@ -1,0 +1,15 @@
+.venv/
+__pycache__/
+*.py[cod]
+build/
+dist*/
+installer/
+release_build_*/
+backup_v*/
+.build-tools/
+*.spec
+*.log
+*.exe
+*.wav
+*.mp3
+*.png
