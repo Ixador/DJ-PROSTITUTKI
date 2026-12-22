@@ -10,12 +10,13 @@ from PyQt6.QtCore import Qt, QObject, QTimer, pyqtSignal, QPropertyAnimation, QE
 from PyQt6.QtGui import QFont, QIcon
 from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QPushButton, QLineEdit, QComboBox, QSlider, QSplitter, QStackedWidget,
-    QGraphicsOpacityEffect, QProgressBar, QButtonGroup)
+    QGraphicsOpacityEffect, QProgressBar, QButtonGroup, QFileDialog)
 
 from audio_engine import Engine, RATE, MAX_SECONDS, decode, analyze, executable
 from dj_widgets import button, clock_text
 from studio_ui import DeckView, Mixer, Overview, A_COLOR, B_COLOR
 from library_ui import Library, EXTENSIONS
+from downloads_ui import Downloads
 
 
 class Workers(QObject):
@@ -86,7 +87,7 @@ class AutoPage(QWidget):
 class Window(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("DJ PROSTITUTKI • Studio")
+        self.setWindowTitle("DJ PROSTITUTKI • Студия")
         self.resize(1380, 850)
         self.setMinimumSize(1060, 720)
         self.engine = Engine()
@@ -95,6 +96,9 @@ class Window(QMainWindow):
         self.manual_tokens = [0, 0]
         self.main_cues = [0.0, 0.0]
         self.fx_saved = [None, None]
+        self.sample_names = [[""]*4 for _ in range(2)]
+        self.sample_tokens = [[0]*4 for _ in range(2)]
+        self.tap_times = [[], []]
         self.session = 0
         self.auto_running = False
         self.auto_paths = []
@@ -117,7 +121,7 @@ class Window(QMainWindow):
         brand.setStyleSheet("background:#dd3944;color:white;font-size:16px;font-weight:900;padding:5px 9px;")
         bar.addWidget(brand)
         self.mode_group = QButtonGroup(self)
-        for i, text in enumerate(("DJ режим", "Автомикс")):
+        for i, text in enumerate(("Пульт диджея", "Автомикс", "Загрузка из РФ")):
             b = button(text, lambda checked=False, k=i: self.switch(k))
             b.setCheckable(True)
             self.mode_group.addButton(b)
@@ -126,15 +130,15 @@ class Window(QMainWindow):
                 b.setChecked(True)
         bar.addStretch()
         self.online_query = QLineEdit()
-        self.online_query.setPlaceholderText("Поиск музыки онлайн")
+        self.online_query.setPlaceholderText("Поиск на YouTube")
         self.online_query.setMaximumWidth(250)
         self.online_query.returnPressed.connect(self.online)
         bar.addWidget(self.online_query)
         self.online_deck = QComboBox()
-        self.online_deck.addItems(["Deck A", "Deck B"])
+        self.online_deck.addItems(["Дека А", "Дека Б"])
         bar.addWidget(self.online_deck)
         bar.addWidget(button("Найти и загрузить", self.online))
-        bar.addWidget(QLabel("MASTER"))
+        bar.addWidget(QLabel("Общая громкость"))
         master = QSlider(Qt.Orientation.Horizontal)
         master.setRange(0, 100)
         master.setValue(75)
@@ -171,6 +175,9 @@ class Window(QMainWindow):
         self.auto_page.start.connect(self.start_auto)
         self.auto_page.stop.connect(self.stop_auto)
         self.stack.addWidget(self.auto_page)
+        self.downloads = Downloads()
+        self.downloads.load.connect(self.load_manual)
+        self.stack.addWidget(self.downloads)
         self.stack.setMinimumHeight(345)
         tl.addWidget(self.stack, 1)
         split.addWidget(top)
@@ -227,7 +234,7 @@ class Window(QMainWindow):
             self.status("Неподдерживаемый формат.")
             return
         self.manual_tokens[i] += 1
-        self.status(f"Deck {'AB'[i]} · загрузка…")
+        self.status(f"Дека {'АБ'[i]} · загрузка…")
         self.workers.load(f"manual:{i}:{self.manual_tokens[i]}", path)
 
     def online(self):
@@ -246,6 +253,19 @@ class Window(QMainWindow):
 
     def loaded(self, token, data, peaks, bpm, title, error):
         parts = token.split(":")
+        if parts[0] == "sample":
+            i, k, serial = map(int, parts[1:])
+            if serial != self.sample_tokens[i][k]:
+                return
+            if error or len(data) > RATE*30:
+                self.status("Ошибка сэмпла · " + (error or "Максимальная длительность 30 секунд."))
+                return
+            with self.engine.lock:
+                self.engine.decks[i].samples[k] = data
+                self.engine.decks[i].sample_pos[k] = None
+            self.sample_names[i][k] = title[:18]
+            self.status("Сэмпл загружен · " + title)
+            return
         if parts[0] == "manual":
             i, serial = map(int, parts[1:])
             if serial != self.manual_tokens[i]:
@@ -258,7 +278,7 @@ class Window(QMainWindow):
                 self.engine.decks[i].rate = 1 + self.decks[i].pitch.value()/100
             self.main_cues[i] = 0
             self.overview.peaks[i] = peaks
-            self.status(f"Deck {'AB'[i]} · {title}")
+            self.status(f"Дека {'АБ'[i]} · {title}")
             return
         _, session, index, deck = parts
         session, index, deck = int(session), int(index), int(deck)
@@ -417,6 +437,8 @@ class Window(QMainWindow):
             if not len(d.data):
                 return
             d.held = held
+            if held:
+                d.effect = None
             if held and delta:
                 d.pos = max(0, min(len(d.data)-1, d.pos + delta/(2*math.pi)*RATE*1.8))
                 d.scrub = math.copysign(min(3, max(.3, abs(delta)*5)), delta)
@@ -461,7 +483,7 @@ class Window(QMainWindow):
         with self.engine.lock:
             d, other = self.engine.decks[i], self.engine.decks[1-i]
             if not d.bpm or not other.bpm:
-                self.status("Для SYNC нужны BPM обеих дек.")
+                self.status("Для синхронизации нужен темп обеих дек.")
                 return
             pitch = round((other.bpm*other.rate/d.bpm-1)*100)
         if not -16 <= pitch <= 16:
@@ -469,6 +491,55 @@ class Window(QMainWindow):
             return
         self.decks[i].pitch.setValue(pitch)
         self.status("Темп выровнен.")
+
+    def load_sample(self, i, k):
+        path, _ = QFileDialog.getOpenFileName(self, "Выберите сэмпл", "",
+            "Аудио (*.wav *.mp3 *.flac *.ogg *.m4a *.aac *.opus);;Все файлы (*)")
+        if not path:
+            return
+        self.sample_tokens[i][k] += 1
+        self.workers.load(f"sample:{i}:{k}:{self.sample_tokens[i][k]}", path)
+
+    def pad_press(self, i, mode, k):
+        with self.engine.lock:
+            d = self.engine.decks[i]
+            if mode == 3:
+                if d.samples[k] is None:
+                    self.status("ПКМ по сэмплу открывает выбор файла.")
+                else:
+                    d.sample_pos[k] = 0
+                return
+            if not len(d.data):
+                return
+            if mode == 0:
+                beat = RATE*60/(d.bpm or 120)
+                if k == 0:
+                    now = time.monotonic()
+                    taps = self.tap_times[i]
+                    if taps and now-taps[-1] > 2:
+                        taps.clear()
+                    taps.append(now)
+                    del taps[:-8]
+                    if len(taps) >= 2:
+                        bpm = 60*(len(taps)-1)/(taps[-1]-taps[0])
+                        if 40 <= bpm <= 240:
+                            d.bpm = bpm
+                    self.status("Нажимайте «Тап темпа» в такт.")
+                elif k == 1:
+                    d.grid_origin = d.pos
+                else:
+                    d.grid_origin += (-.25 if k == 2 else .25)*beat
+            elif mode == 2:
+                d.effect = {"kind": ("baby", "flare", "jet", "spin")[k],
+                            "origin": d.pos, "elapsed": 0}
+                d.loop = False
+            else:
+                self.pad(i, {1: 1, 4: 0, 5: 2, 6: 3}[mode], k)
+
+    def pad_release(self, i, mode, k):
+        if mode == 2 and k != 3:
+            with self.engine.lock:
+                self.engine.decks[i].effect = None
 
     def pad(self, i, mode, k):
         with self.engine.lock:
@@ -512,6 +583,7 @@ class Window(QMainWindow):
         with self.engine.lock:
             for i, d in enumerate(self.engine.decks):
                 self.overview.progress[i] = max(0, min(1, d.pos/max(1, len(d.data)-1)))
+                self.overview.grids[i] = (len(d.data), d.bpm, d.grid_origin)
                 if self.mode == 0:
                     self.decks[i].update_state(d, dt)
             cross = round(self.engine.cross*1000)
@@ -551,6 +623,14 @@ QSlider::handle:vertical { height:13px; margin:0 -6px; background:#686e73; borde
 QSplitter::handle { background:#45484c; }
 QProgressBar { background:#17191b; border:1px solid #494c50; border-radius:3px; min-height:9px; }
 QProgressBar::chunk { background:#27c6d9; }
+QFrame#deck QPushButton#performancePad {
+ background:#303941; border:1px solid #53616b; border-radius:6px;
+ color:#e4edf0; font-weight:600; padding:4px;
+}
+QFrame#deck QPushButton#performancePad:hover { background:#394b56; border-color:#27c6d9; }
+QFrame#deck QPushButton#performancePad:pressed {
+ background:#27c6d9; color:#102027; border-color:#a6f6ff;
+}
 """
 
 

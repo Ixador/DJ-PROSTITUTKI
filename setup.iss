@@ -1,5 +1,5 @@
 ﻿#define AppName "DJ PROSTITUTKI"
-#define AppVersion "2.0.0"
+#define AppVersion "3.0.0"
 #define AppExeName "DJ PROSTITUTKI.exe"
 
 [Setup]

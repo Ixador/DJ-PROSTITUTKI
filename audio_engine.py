@@ -89,6 +89,10 @@ class Deck:
         self.bpm = 0.0
         self.peaks = np.zeros(400)
         self.title = "Нет трека"
+        self.grid_origin = 0.0
+        self.effect = None
+        self.samples = [None] * 4
+        self.sample_pos = [None] * 4
 
     def reset_filter(self):
         self.low_zi.fill(0)
@@ -96,10 +100,35 @@ class Deck:
 
     def render(self, frames, target):
         out = np.zeros((frames, 2), dtype=np.float32)
-        if not len(self.data):
-            return out
         rate = (self.scrub if time.monotonic() < self.scrub_until else 0) if self.held else (self.rate if self.playing else 0)
-        if rate:
+        if self.effect and len(self.data):
+            effect = self.effect
+            t = (effect["elapsed"] + np.arange(frames)) / RATE
+            origin = effect["origin"]
+            kind = effect["kind"]
+            if kind == "spin":
+                positions = origin - RATE*(2*np.minimum(t, 1.4) - np.minimum(t, 1.4)**2/1.4)
+            else:
+                frequency, depth = {"baby": (2.5, .09), "flare": (3.0, .13),
+                                    "jet": (1.3, .22)}[kind]
+                positions = origin + RATE*depth*np.sin(2*np.pi*frequency*t)
+                if kind == "jet":
+                    positions += RATE*.025*np.sin(2*np.pi*5*t)
+            valid = (positions >= 0) & (positions < len(self.data)-1)
+            pos = np.clip(positions, 0, len(self.data)-1)
+            ix = pos.astype(np.int64)
+            frac = (pos-ix)[:, None]
+            out[:] = self.data[ix]*(1-frac) + self.data[np.minimum(ix+1, len(self.data)-1)]*frac
+            out[~valid] = 0
+            if kind == "flare":
+                phase = (t*3) % 1
+                gate = np.clip((phase-.22)*30, 0, 1)
+                out *= gate[:, None]
+            self.pos = float(pos[-1])
+            effect["elapsed"] += frames
+            if kind == "spin" and effect["elapsed"] >= int(1.4*RATE):
+                self.effect = None
+        elif rate and len(self.data):
             positions = self.pos + np.arange(frames) * rate
             if self.loop and not self.held and self.loop_end > self.loop_start:
                 positions = self.loop_start + (positions - self.loop_start) % (self.loop_end - self.loop_start)
@@ -116,6 +145,14 @@ class Deck:
             elif self.pos >= len(self.data)-1 or self.pos < 0:
                 self.pos = min(max(self.pos, 0), len(self.data)-1)
                 self.playing = False
+        for slot, sample in enumerate(self.samples):
+            pos = self.sample_pos[slot]
+            if sample is None or pos is None:
+                continue
+            count = min(frames, len(sample)-pos)
+            if count > 0:
+                out[:count] += sample[pos:pos+count]
+            self.sample_pos[slot] = pos+count if pos+count < len(sample) else None
         # Two one-pole crossovers split the signal into three complementary bands.
         low, self.low_zi = signal.lfilter([LOW_A], [1, -(1-LOW_A)], out, axis=0, zi=self.low_zi)
         upper, self.high_zi = signal.lfilter([HIGH_A], [1, -(1-HIGH_A)], out, axis=0, zi=self.high_zi)
@@ -168,6 +205,8 @@ class Engine:
         d.data, d.peaks, d.bpm, d.title = data, peaks, bpm, title
         d.pos, d.playing, d.held, d.loop = 0.0, playing, False, False
         d.cues = [None]*4
+        d.grid_origin = 0
+        d.effect = None
         d.reset_filter()
 
     def transition(self, target, seconds):
